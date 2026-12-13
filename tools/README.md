@@ -526,7 +526,10 @@ Fill panes sets it (turned from pane 1's first view, 90° across).
 `--equirect` exports the full 2:1 stitched sphere with Spherical Video V1
 and V2 metadata instead of a flat view (widths above 4096 px require
 `--codec h265`). `--stab off|lean|horizon|direction` applies gyro
-stabilization from the clip's IMU track (default `off`).
+stabilization from the clip's IMU track (default `off`). `--audio` mixes
+the clip's audio (48 kHz stereo AAC across all parts of a chaptered
+recording); `--audio-stream N|default|all` picks the stream(s) and implies
+`--audio`, and `--audio-bitrate KBPS` sets the AAC bitrate (default 192).
 `--gap PCT` (of the output height, default 0.4) and `--gap-color RRGGBB`
 set the divider.
 

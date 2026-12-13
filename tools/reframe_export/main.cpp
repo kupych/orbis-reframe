@@ -28,9 +28,11 @@
 #include <string>
 #include <vector>
 
-#include <ClipMetadata.h>       // camera::ReadClipImu (--stab)
+#include <ClipMetadata.h>       // camera::ReadClipImu (--stab), camera::ClipAudioParts (--audio)
 #include <NativeStitchSource.h> // stitch::NativeStitchSource, stitch::Frame, stitch::PreviewStitchConfig
 #include <ProbeClip.h>          // stitch::ProbeClip
+#include <orbis-core/audio/AudioDemux.h>
+#include <orbis-core/audio/AudioMixer.h>
 #include <orbis-core/stab/GyroStabilizer.h>
 
 #include "FlatVideoReader.h" // exportpipe::FlatVideoReader::probe (--inset)
@@ -64,6 +66,9 @@ struct Args {
     bool tenBit = false;
     bool equirect = false;
     std::string stabMode = "off"; // off | lean | horizon | direction
+    bool audio = false;
+    int audioStream = -1; // -1 = default, -2 = all, >= 0 = stream ordinal
+    int audioBitrateKbps = 192;
     int64_t bitrateKbps = 40000;
     int stitchW = 0; // equirect intermediate width (0 => auto)
     int stitchH = 0;
@@ -129,6 +134,10 @@ const char kUsage[] =
     "  --bit-depth 8|10      10 = HEVC Main 10 from P010 (h265 only; default 8)\n"
     "  --equirect            360 equirectangular output (2:1, Spherical V1+V2 metadata)\n"
     "  --stab MODE           stabilization: off | lean | horizon | direction (default off)\n"
+    "  --audio               include clip audio (48 kHz stereo AAC across all parts)\n"
+    "  --audio-stream S      audio stream ordinal (0, 1, ...), 'default', or 'all'\n"
+    "                        (implies --audio; default: container default stream)\n"
+    "  --audio-bitrate KBPS  AAC audio bitrate in kbps (default 192)\n"
     "  --bitrate KBPS        output bitrate (default 40000)\n"
     "  --stitch-size WxH     equirect intermediate resolution, 2:1 (default: the full\n"
     "                        source sphere, at least 2*outW)\n"
@@ -225,7 +234,25 @@ Args parseArgs(int argc, char **argv)
             a.equirect = true;
         else if (k == "--stab")
             a.stabMode = next("--stab");
-        else if (k == "--bitrate")
+        else if (k == "--audio")
+            a.audio = true;
+        else if (k == "--audio-stream") {
+            const std::string s = next("--audio-stream");
+            a.audio = true;
+            if (s == "default")
+                a.audioStream = -1;
+            else if (s == "all")
+                a.audioStream = -2;
+            else {
+                if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
+                    die("bad --audio-stream (want non-negative integer, 'default' or 'all')");
+                a.audioStream = std::atoi(s.c_str());
+            }
+        } else if (k == "--audio-bitrate") {
+            a.audioBitrateKbps = std::atoi(next("--audio-bitrate").c_str());
+            if (a.audioBitrateKbps <= 0)
+                die("bad --audio-bitrate (want positive kbps)");
+        } else if (k == "--bitrate")
             a.bitrateKbps = std::atoll(next("--bitrate").c_str());
         else if (k == "--depth-seam")
             a.method = stitch::PreviewStitchConfig::Method::DepthSeam;
@@ -594,6 +621,10 @@ int main(int argc, char **argv)
     }
 
     // --- reproject + NVENC encode, frame by frame ---
+    constexpr int kAudioRate = 48000;
+    constexpr int kAudioChannels = 2;
+    constexpr int64_t kMixFramesPerMs = kAudioRate / 1000;
+
     exportpipe::FlattenConfig fc;
     fc.out_path = a.output;
     fc.out_w = a.outW;
@@ -603,6 +634,49 @@ int main(int argc, char **argv)
     fc.ten_bit = a.tenBit;
     fc.spherical = a.equirect;
     fc.bitrate_kbps = a.bitrateKbps;
+
+    bool withAudio = false;
+    orbiscore::AudioMixer mixer(kAudioRate, kAudioChannels);
+    if (a.audio) {
+        const std::vector<orbiscore::AudioPart> parts = camera::ClipAudioParts(a.input);
+        const int nStreams =
+            parts.empty() ? 0 : orbiscore::AudioDemux::countAudioStreams(parts[0].path);
+        if (nStreams <= 0) {
+            std::printf("audio:  none (clip has no audio streams)\n");
+        } else {
+            if (a.audioStream >= nStreams)
+                die("--audio-stream " + std::to_string(a.audioStream) + " out of range (clip has " +
+                    std::to_string(nStreams) + " audio stream(s))");
+            std::vector<orbiscore::MixClip> clips;
+            auto addStream = [&](int stream) {
+                orbiscore::MixClip m;
+                m.parts = parts;
+                m.stream = stream;
+                m.startFrame = 0;
+                m.inFrame = trimIn * kMixFramesPerMs;
+                m.lengthFrames = (trimOut - trimIn) * kMixFramesPerMs;
+                clips.push_back(std::move(m));
+            };
+            if (a.audioStream == -2) {
+                for (int s = 0; s < nStreams; ++s)
+                    addStream(s);
+            } else {
+                addStream(a.audioStream);
+            }
+            mixer.setClips(std::move(clips));
+            withAudio = true;
+            fc.audio_sample_rate = kAudioRate;
+            fc.audio_channels = kAudioChannels;
+            fc.audio_bitrate_kbps = a.audioBitrateKbps;
+            const std::string streamLabel =
+                a.audioStream == -2   ? "all " + std::to_string(nStreams) + " streams"
+                : a.audioStream == -1 ? "default stream"
+                                      : "stream " + std::to_string(a.audioStream);
+            std::printf("audio:  AAC stereo %d Hz @ %d kbps (%s, %zu part%s)\n", kAudioRate,
+                        a.audioBitrateKbps, streamLabel.c_str(), parts.size(),
+                        parts.size() == 1 ? "" : "s");
+        }
+    }
 
     exportpipe::FlattenWriter writer;
     if (!writer.open(fc, err))
@@ -657,6 +731,7 @@ int main(int argc, char **argv)
     const double halfFrameMs = 500.0 / fps;
     int lastPct = -1;
     int64_t written = 0;
+    std::vector<float> pcm;
     // Pane n's pose of output frame `written`.
     const auto panePose = [&](size_t n) {
         const std::vector<view::Pose> &pp = panePoses[n];
@@ -754,6 +829,17 @@ int main(int argc, char **argv)
             }
         }
         ++written;
+        if (withAudio) {
+            const int64_t target = std::llround(written * kAudioRate / fps);
+            const int64_t need = target - writer.audioFramesWritten();
+            if (need > 0) {
+                pcm.assign(static_cast<size_t>(need) * kAudioChannels, 0.0f);
+                mixer.mixInto(pcm.data(), writer.audioFramesWritten(), need);
+                orbiscore::AudioMixer::limit(pcm.data(), need * kAudioChannels);
+                if (!writer.addAudio(pcm.data(), need, err))
+                    die(err);
+            }
+        }
         const int pct = frameCount > 0 ? static_cast<int>(written * 100 / frameCount) : 100;
         if (pct != lastPct) {
             lastPct = pct;
