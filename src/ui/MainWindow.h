@@ -209,6 +209,8 @@ private:
     // else the whole timeline), the privacy checks and where to save, then
     // m_exports renders it to one flat .mp4.
     void exportFlatVideo();
+    void exportEquirectVideo();
+    void exportVideo(bool initialEquirect);
     // What a part of the timeline holds: [fromMs, toMs) (toMs <= fromMs: the
     // whole timeline, fromMs = toMs = 0), the clips it takes something of
     // (first..last; -1 for none), and the dialog's summary of it.
@@ -834,6 +836,7 @@ private:
     bool m_noSoundNoticeShown = false;  // "No sound output found", once a session
     QSet<QString> m_gpuFallbackNoticed; // files said to play slowly, once a session each
     QAction *m_exportAction = nullptr;
+    QAction *m_export360Action = nullptr;
     // The clip under the playhead, remembered so the export can re-open it
     // independently of playback; empty until a clip opens. Plus its frame rate.
     QString m_clipPath;

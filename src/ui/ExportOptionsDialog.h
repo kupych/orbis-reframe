@@ -10,6 +10,7 @@
 class QComboBox;
 class QFormLayout;
 class QLabel;
+class QPushButton;
 class QSpinBox;
 class QTimeEdit;
 class QToolButton;
@@ -43,17 +44,25 @@ public:
         qint64 rangeMs = 0;
         int keyCount = 0;
         QStringList keylessClips;
+        // For 360 equirectangular export: largest 360 lens width in the scope
+        // (picks the default 2:1 preset), timeline features that don't apply
+        // on a sphere and will be skipped, and whether any flat main-track
+        // clips fall inside the scope.
+        int sourceLensWidth = 0;
+        QStringList equirectSkipped;
+        bool hasFlatClips = false;
     };
     // `fps` is the rate the export will actually run at. The part itself is
     // picked on the timeline before the dialog opens; × and From / To change
     // it from here (signals), and setScope shows the result.
     ExportOptionsDialog(const Scope &scope, double fps, const OutputSettings &output,
-                        QWidget *parent = nullptr);
+                        QWidget *parent = nullptr, bool initialEquirect = false);
 
     // What's to export now: the label, the summary, the file size.
     void setScope(const Scope &scope);
     const Scope &scope() const { return m_scopeNow; }
 
+    bool equirect() const;
     int outWidth() const;
     int outHeight() const;
     bool h265() const;
@@ -73,10 +82,13 @@ signals:
 
 private:
     OutputSettings::Quality quality() const;
+    void populateResolutions();
+    void updateCodecConstraints();
     void updateRate();
     void showScope();
 
     Scope m_scopeNow;
+    OutputSettings m_output;
     QFormLayout *m_form = nullptr;
     QLabel *m_scopeLabel = nullptr;
     QToolButton *m_whole = nullptr;
@@ -84,13 +96,16 @@ private:
     QTimeEdit *m_to = nullptr;
     QLabel *m_summary = nullptr;
     QLabel *m_keyless = nullptr;
+    QLabel *m_equirectNotice = nullptr;
 
     double m_fps = 0.0;
     qint64 m_rangeMs = 0;
+    QComboBox *m_format = nullptr;
     QComboBox *m_resolution = nullptr;
     QComboBox *m_codec = nullptr;
     QComboBox *m_bitDepth = nullptr;
     QComboBox *m_quality = nullptr;
     QSpinBox *m_customMbps = nullptr; // the rate; editable for Custom only
     QLabel *m_estimate = nullptr;
+    QPushButton *m_exportBtn = nullptr;
 };

@@ -30,18 +30,24 @@
 #include "../render/EquirectViewportWindow.h"
 #include <orbis-core/audio/NoiseFilter.h> // orbiscore::voiceModesReady
 
-void MainWindow::exportFlatVideo()
+void MainWindow::exportFlatVideo() { exportVideo(false); }
+
+void MainWindow::exportEquirectVideo() { exportVideo(true); }
+
+void MainWindow::exportVideo(bool initialEquirect)
 {
     if (m_exports->exporting())
         return;
     const int nclips = m_timeline->count();
     if (nclips == 0)
         return;
+    const QString initialTitle =
+        initialEquirect ? tr("Export 360° equirectangular") : tr("Export flat video");
     // Checked first: without a hardware encoder the export would only fail
     // once FFmpeg opens the encoder, with its own error text.
     if (!syscheck::hwEncoderAvailable()) {
-        QMessageBox box(QMessageBox::Warning, tr("Export flat video"),
-                        syscheck::hwEncoderMissingText(), QMessageBox::Ok, this);
+        QMessageBox box(QMessageBox::Warning, initialTitle, syscheck::hwEncoderMissingText(),
+                        QMessageBox::Ok, this);
         // What each encoder lacks, for a bug report.
         box.setDetailedText(syscheck::hwEncoderReport());
         box.exec();
@@ -57,15 +63,15 @@ void MainWindow::exportFlatVideo()
         return;
 
     if (exportPart(*m_timeline, 0, 0).scope.rangeMs < 100) {
-        QMessageBox::warning(this, tr("Export flat video"),
-                             tr("The timeline is too short to export."));
+        QMessageBox::warning(this, initialTitle, tr("The timeline is too short to export."));
         return;
     }
 
     // What to export is the part selected on the timeline (none: the whole
     // timeline), picked there before; the dialog shows it, and its × and
     // From / To change it while it's open.
-    ExportOptionsDialog opts(currentExportPart().scope, exportFps(), m_project->output(), this);
+    ExportOptionsDialog opts(currentExportPart().scope, exportFps(), m_project->output(), this,
+                             initialEquirect);
     connect(&opts, &ExportOptionsDialog::wholeTimelineRequested, m_timelineWidget,
             &TimelineWidget::clearExportRange);
     // From / To typed in: the part on the timeline, and the end changed
@@ -97,6 +103,15 @@ void MainWindow::exportFlatVideo()
     const ExportPart part = currentExportPart();
     if (part.first < 0)
         return;
+    const bool equirect = opts.equirect();
+    const QString exportTitle =
+        equirect ? tr("Export 360° equirectangular") : tr("Export flat video");
+    if (equirect && part.scope.hasFlatClips) {
+        QMessageBox::warning(
+            this, exportTitle,
+            tr("Flat video clips on the main track cannot be exported as 360° equirectangular."));
+        return;
+    }
     const double fps = exportFps();
 
     // A clip with the privacy blur on is only exported once all of it that
@@ -112,10 +127,11 @@ void MainWindow::exportFlatVideo()
     for (int i = part.first; i <= part.last; ++i) {
         const ClipItem &c = m_timeline->clipAt(i);
         qint64 from = c.trimInMs, to = c.trimOutMs;
-        m_timeline->shownSourceRange(c.id, from, to);
+        if (!equirect)
+            m_timeline->shownSourceRange(c.id, from, to);
         shown.push_back({&c, from, to});
     }
-    if (!part.scope.whole) {
+    if (!equirect && !part.scope.whole) {
         // The transition at a cut, if it plays footage past the trims and
         // reaches into [fromMs, toMs).
         const auto reaching = [&](int leftIndex) -> const Transition * {
@@ -140,7 +156,7 @@ void MainWindow::exportFlatVideo()
     }
     for (const Shown &sh : shown)
         if (const QString why = m_privacy.blocker(*sh.clip, sh.fromMs, sh.toMs); !why.isEmpty()) {
-            QMessageBox::warning(this, tr("Export flat video"), why);
+            QMessageBox::warning(this, exportTitle, why);
             return;
         }
     {
@@ -149,7 +165,7 @@ void MainWindow::exportFlatVideo()
             if (const QString w = m_privacy.staleness(*sh.clip, sh.fromMs, sh.toMs, true);
                 !w.isEmpty())
                 stale << w;
-        if (!confirmStalePrivacy(tr("Export flat video"), stale))
+        if (!confirmStalePrivacy(exportTitle, stale))
             return;
     }
 
@@ -175,8 +191,7 @@ void MainWindow::exportFlatVideo()
                           "%2. Their audio will be exported without it.")
                            .arg(reason, clips.join(QStringLiteral(", ")));
             }
-            QMessageBox box(QMessageBox::Warning, tr("Export flat video"), text,
-                            QMessageBox::Cancel, this);
+            QMessageBox box(QMessageBox::Warning, exportTitle, text, QMessageBox::Cancel, this);
             QPushButton *go = box.addButton(tr("Export anyway"), QMessageBox::AcceptRole);
             box.setDefaultButton(QMessageBox::Cancel);
             box.exec();
@@ -185,9 +200,9 @@ void MainWindow::exportFlatVideo()
         }
     }
 
-    const QString path = askOutputPath(tr("Export flat video"),
-                                       renderjobs::suggestedExportPath(m_project->filePath()),
-                                       tr("MP4 video (*.mp4)"), QStringLiteral("mp4"));
+    const QString path =
+        askOutputPath(exportTitle, renderjobs::suggestedExportPath(m_project->filePath()),
+                      tr("MP4 video (*.mp4)"), QStringLiteral("mp4"));
     if (path.isEmpty())
         return;
 
@@ -198,6 +213,7 @@ void MainWindow::exportFlatVideo()
     req.outHeight = opts.outHeight();
     req.h265 = opts.h265();
     req.tenBit = opts.tenBit();
+    req.equirect = equirect;
     req.bitrateKbps = opts.bitrateKbps();
     req.fromMs = part.fromMs;
     req.toMs = part.toMs;
@@ -207,9 +223,10 @@ void MainWindow::exportFlatVideo()
     for (int i = 0; i < nclips; ++i)
         req.clips.push_back(exportJobFor(m_timeline->clipAt(i)));
     req.mix = renderjobs::mixClips(*m_timeline); // the audio tracks
-    // The overlay tracks, over the flat main clips.
-    req.insets = renderjobs::insetJobs(*m_timeline, req.outWidth, req.outHeight, m_privacy,
-                                       fieldSources(true));
+    // The overlay tracks, over the flat main clips (omitted in 360 mode).
+    if (!equirect)
+        req.insets = renderjobs::insetJobs(*m_timeline, req.outWidth, req.outHeight, m_privacy,
+                                           fieldSources(true));
 
     // The export opens its own NativeStitchSource (on the shared decode
     // device) -- pause playback so the two stitch pipelines don't contend
@@ -248,6 +265,8 @@ MainWindow::ExportPart MainWindow::exportPart(const Timeline &tl, qint64 fromMs,
     ExportOptionsDialog::Scope &sc = part.scope;
     sc.whole = whole;
     qint64 atMs = 0;
+    bool hasSplit = false;
+    bool hasScreenFx = false;
     for (int i = 0; i < tl.count(); ++i) {
         const ClipItem &c = tl.clipAt(i);
         const qint64 endMs = atMs + c.timelineDurationMs();
@@ -257,6 +276,15 @@ MainWindow::ExportPart MainWindow::exportPart(const Timeline &tl, qint64 fromMs,
             part.last = i;
             ++sc.clipCount;
             sc.keyCount += c.reframe.count();
+            if (c.flat) {
+                sc.hasFlatClips = true;
+            } else {
+                sc.sourceLensWidth = std::max(sc.sourceLensWidth, c.sourceWidth);
+                if (c.split.isSplit())
+                    hasSplit = true;
+                if (c.effects.sharpen || c.effects.vignette || c.effects.grain)
+                    hasScreenFx = true;
+            }
             if (c.reframe.isEmpty()) {
                 const qint64 s = atMs / 1000;
                 sc.keylessClips << tr("%1 · %2 (at %3:%4)")
@@ -268,6 +296,36 @@ MainWindow::ExportPart MainWindow::exportPart(const Timeline &tl, qint64 fromMs,
         }
         atMs = endMs;
     }
+    const qint64 rangeStart = whole ? 0 : fromMs;
+    const qint64 rangeEnd = whole ? atMs : toMs;
+    bool hasOverlays = false;
+    for (int t = 0; t < tl.trackCount() && !hasOverlays; ++t) {
+        const Track &tr = tl.trackAt(t);
+        if (tr.kind != Track::Kind::Video || tr.muted)
+            continue;
+        for (const TrackClip &tc : tr.clips) {
+            if (tc.endMs() > rangeStart && tc.startMs < rangeEnd) {
+                hasOverlays = true;
+                break;
+            }
+        }
+    }
+    bool hasTransitions = false;
+    for (const Transition &tr : tl.transitions()) {
+        const Timeline::TransitionSpan sp = tl.transitionSpan(tr);
+        if (sp.plays() && sp.endMs() > rangeStart && sp.startMs() < rangeEnd) {
+            hasTransitions = true;
+            break;
+        }
+    }
+    if (hasOverlays)
+        sc.equirectSkipped << tr("overlays, titles and gauges");
+    if (hasSplit)
+        sc.equirectSkipped << tr("split screen");
+    if (hasTransitions)
+        sc.equirectSkipped << tr("transitions");
+    if (hasScreenFx)
+        sc.equirectSkipped << tr("screen-space effects (sharpen, vignette, grain)");
     sc.totalMs = atMs;
     sc.fromMs = part.fromMs;
     sc.toMs = part.toMs;
@@ -308,7 +366,10 @@ bool MainWindow::checkSourcesPresent(const QStringList &missing)
 
 void MainWindow::updateExportEnabled()
 {
-    m_exportAction->setEnabled(!m_exports->exporting() && m_timeline->count() > 0 && m_fps > 0.0);
+    const bool on = !m_exports->exporting() && m_timeline->count() > 0 && m_fps > 0.0;
+    m_exportAction->setEnabled(on);
+    if (m_export360Action)
+        m_export360Action->setEnabled(on);
 }
 
 void MainWindow::updateScreenshotEnabled()

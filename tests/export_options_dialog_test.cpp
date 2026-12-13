@@ -7,8 +7,11 @@
 #include "AppSettings.h"
 #include "../core/OutputSettings.h"
 #include <QApplication>
+#include <QComboBox>
+#include <QDialogButtonBox>
 #include <QLabel>
 #include <QLayout>
+#include <QPushButton>
 #include <QSignalSpy>
 #include <QTest>
 #include <QTemporaryDir>
@@ -137,6 +140,50 @@ int main(int argc, char **argv)
     d.setScope(whole());
     CHECK(!clear->isVisible());
     CHECK(from->time().msecsSinceStartOfDay() == 0 && to->time().msecsSinceStartOfDay() == 20000);
+
+    // 360 equirectangular format: 2:1 presets, sensible default from source
+    // lens width, H.265 enforced above 4096 px wide, skipped-features notice,
+    // and flat-clip export guard.
+    {
+        ExportOptionsDialog::Scope eqScope = whole();
+        eqScope.sourceLensWidth = 3840; // X5 8K -> default 7680x3840
+        eqScope.equirectSkipped = {QStringLiteral("overlays, titles and gauges")};
+        ExportOptionsDialog eq(eqScope, 29.97, OutputSettings{}, nullptr, true);
+        eq.show();
+        auto *fmt = eq.findChild<QComboBox *>(QStringLiteral("exportFormat"));
+        auto *res = eq.findChild<QComboBox *>(QStringLiteral("exportResolution"));
+        auto *codec = eq.findChild<QComboBox *>(QStringLiteral("exportCodec"));
+        auto *notice = eq.findChild<QLabel *>(QStringLiteral("exportEquirectNotice"));
+        auto *buttons = eq.findChild<QDialogButtonBox *>();
+        CHECK(fmt && res && codec && notice && buttons);
+        if (fmt && res && codec && notice && buttons) {
+            CHECK(eq.equirect());
+            CHECK(eq.outWidth() == 7680 && eq.outHeight() == 3840);
+            CHECK(eq.h265());
+            CHECK(!codec->isEnabled()); // > 4096 px requires H.265
+            CHECK(notice->isVisible());
+            CHECK(notice->text().contains(QStringLiteral("overlays")));
+            CHECK(buttons->button(QDialogButtonBox::Ok)->isEnabled());
+
+            // 5760x2880 still requires H.265; 3840x1920 allows H.264 again.
+            res->setCurrentIndex(1);
+            CHECK(eq.outWidth() == 5760 && eq.outHeight() == 2880);
+            CHECK(!codec->isEnabled() && eq.h265());
+            res->setCurrentIndex(0);
+            CHECK(eq.outWidth() == 3840 && eq.outHeight() == 1920);
+            CHECK(codec->isEnabled());
+
+            // Flat clips on the main track block 360 export cleanly.
+            eqScope.hasFlatClips = true;
+            eq.setScope(eqScope);
+            CHECK(!buttons->button(QDialogButtonBox::Ok)->isEnabled());
+            // Switching back to Flat video re-enables export.
+            fmt->setCurrentIndex(0);
+            CHECK(!eq.equirect());
+            CHECK(buttons->button(QDialogButtonBox::Ok)->isEnabled());
+            CHECK(!notice->isVisible());
+        }
+    }
 
     std::printf(g_failures ? "export_options_dialog_test: %d FAILED\n"
                            : "export_options_dialog_test: all passed\n",

@@ -65,12 +65,15 @@ private:
 } // namespace
 
 ExportOptionsDialog::ExportOptionsDialog(const Scope &scope, double fps,
-                                         const OutputSettings &output, QWidget *parent)
+                                         const OutputSettings &output, QWidget *parent,
+                                         bool initialEquirect)
     : QDialog(parent)
     , m_scopeNow(scope)
+    , m_output(output)
     , m_fps(fps)
 {
-    setWindowTitle(tr("Export Flat Video"));
+    setWindowTitle(initialEquirect ? tr("Export 360° Equirectangular Video")
+                                   : tr("Export Flat Video"));
     setModal(true);
 
     auto *form = new QFormLayout(this);
@@ -134,27 +137,28 @@ ExportOptionsDialog::ExportOptionsDialog(const Scope &scope, double fps,
     m_keyless->setWordWrap(true);
     form->addRow(tr("Not reframed:"), m_keyless);
 
-    // The project aspect's presets, plus the project size itself if it isn't
-    // one (a hand-edited .orp); the project size is preselected.
+    // 360 equirectangular mode: lists features present on the timeline that
+    // don't apply on a sphere (overlays, titles, split screen, transitions,
+    // screen-space effects) or blocks when flat main-track clips are in range.
+    m_equirectNotice = new QLabel(this);
+    m_equirectNotice->setObjectName(QStringLiteral("exportEquirectNotice"));
+    m_equirectNotice->setTextFormat(Qt::RichText);
+    m_equirectNotice->setWordWrap(true);
+    form->addRow(tr("360° note:"), m_equirectNotice);
+
+    m_format = new QComboBox(this);
+    m_format->setObjectName(QStringLiteral("exportFormat"));
+    m_format->addItem(tr("Flat video (reframed)"), false);
+    m_format->addItem(tr("360° equirectangular (2:1)"), true);
+    m_format->setCurrentIndex(initialEquirect ? 1 : 0);
+    form->addRow(tr("Format:"), m_format);
+
     m_resolution = new QComboBox(this);
-    bool projectSizeListed = false;
-    for (const auto &sz : OutputSettings::presets(output.aspect))
-        projectSizeListed |= (sz.w == output.width && sz.h == output.height);
-    auto addSize = [&](int w, int h) {
-        const bool isProject = (w == output.width && h == output.height);
-        m_resolution->addItem(isProject ? tr("%1 x %2 (project)").arg(w).arg(h)
-                                        : QStringLiteral("%1 x %2").arg(w).arg(h),
-                              QSize(w, h));
-        if (isProject)
-            m_resolution->setCurrentIndex(m_resolution->count() - 1);
-    };
-    for (const auto &sz : OutputSettings::presets(output.aspect))
-        addSize(sz.w, sz.h);
-    if (!projectSizeListed)
-        addSize(output.width, output.height);
+    m_resolution->setObjectName(QStringLiteral("exportResolution"));
     form->addRow(tr("Resolution:"), m_resolution);
 
     m_codec = new QComboBox(this);
+    m_codec->setObjectName(QStringLiteral("exportCodec"));
     m_codec->addItem(tr("H.265 (HEVC)"));
     m_codec->addItem(tr("H.264"));
     form->addRow(tr("Codec:"), m_codec);
@@ -162,6 +166,7 @@ ExportOptionsDialog::ExportOptionsDialog(const Scope &scope, double fps,
     // The project's bit depth preselected, as its size is; 10-bit is HEVC
     // Main 10, so H.264 is always 8-bit.
     m_bitDepth = new QComboBox(this);
+    m_bitDepth->setObjectName(QStringLiteral("exportBitDepth"));
     m_bitDepth->addItem(output.tenBit ? tr("8-bit") : tr("8-bit (project)"), false);
     m_bitDepth->addItem(output.tenBit ? tr("10-bit (project)") : tr("10-bit"), true);
     m_bitDepth->setCurrentIndex(output.tenBit ? 1 : 0);
@@ -201,23 +206,86 @@ ExportOptionsDialog::ExportOptionsDialog(const Scope &scope, double fps,
         if (quality() == OutputSettings::Quality::Custom)
             m_customMbps->setValue(s.value(kCustomMbpsKey, 40).toInt());
     }
-    showScope();
-    connect(m_resolution, &QComboBox::currentIndexChanged, this, &ExportOptionsDialog::updateRate);
-    connect(m_codec, &QComboBox::currentIndexChanged, this, &ExportOptionsDialog::updateRate);
-    connect(m_quality, &QComboBox::currentIndexChanged, this, &ExportOptionsDialog::updateRate);
-    connect(m_customMbps, &QSpinBox::valueChanged, this, &ExportOptionsDialog::updateRate);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    buttons->button(QDialogButtonBox::Ok)->setText(tr("Export…"));
+    m_exportBtn = buttons->button(QDialogButtonBox::Ok);
+    m_exportBtn->setText(tr("Export…"));
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     form->addRow(buttons);
+
+    populateResolutions();
+    updateCodecConstraints();
+    showScope();
+
+    connect(m_format, &QComboBox::currentIndexChanged, this, [this] {
+        setWindowTitle(equirect() ? tr("Export 360° Equirectangular Video")
+                                  : tr("Export Flat Video"));
+        populateResolutions();
+        updateCodecConstraints();
+        showScope();
+    });
+    connect(m_resolution, &QComboBox::currentIndexChanged, this, [this] {
+        updateCodecConstraints();
+        updateRate();
+    });
+    connect(m_codec, &QComboBox::currentIndexChanged, this, &ExportOptionsDialog::updateRate);
+    connect(m_quality, &QComboBox::currentIndexChanged, this, &ExportOptionsDialog::updateRate);
+    connect(m_customMbps, &QSpinBox::valueChanged, this, &ExportOptionsDialog::updateRate);
 }
 
 void ExportOptionsDialog::setScope(const Scope &scope)
 {
     m_scopeNow = scope;
     showScope();
+}
+
+void ExportOptionsDialog::populateResolutions()
+{
+    const QSignalBlocker block(m_resolution);
+    m_resolution->clear();
+    if (equirect()) {
+        const auto def = OutputSettings::defaultEquirectSize(m_scopeNow.sourceLensWidth);
+        for (const auto &sz : OutputSettings::equirectPresets()) {
+            const bool isDef = (sz.w == def.w && sz.h == def.h);
+            const QString label = isDef && m_scopeNow.sourceLensWidth > 0
+                                      ? tr("%1 x %2 (source)").arg(sz.w).arg(sz.h)
+                                      : QStringLiteral("%1 x %2").arg(sz.w).arg(sz.h);
+            m_resolution->addItem(label, QSize(sz.w, sz.h));
+            if (isDef)
+                m_resolution->setCurrentIndex(m_resolution->count() - 1);
+        }
+        return;
+    }
+    // The project aspect's presets, plus the project size itself if it isn't
+    // one (a hand-edited .orp); the project size is preselected.
+    bool projectSizeListed = false;
+    for (const auto &sz : OutputSettings::presets(m_output.aspect))
+        projectSizeListed |= (sz.w == m_output.width && sz.h == m_output.height);
+    auto addSize = [&](int w, int h) {
+        const bool isProject = (w == m_output.width && h == m_output.height);
+        m_resolution->addItem(isProject ? tr("%1 x %2 (project)").arg(w).arg(h)
+                                        : QStringLiteral("%1 x %2").arg(w).arg(h),
+                              QSize(w, h));
+        if (isProject)
+            m_resolution->setCurrentIndex(m_resolution->count() - 1);
+    };
+    for (const auto &sz : OutputSettings::presets(m_output.aspect))
+        addSize(sz.w, sz.h);
+    if (!projectSizeListed)
+        addSize(m_output.width, m_output.height);
+}
+
+void ExportOptionsDialog::updateCodecConstraints()
+{
+    const bool needsH265 = outWidth() > OutputSettings::kH264MaxWidth;
+    if (needsH265 && m_codec->currentIndex() != 0)
+        m_codec->setCurrentIndex(0);
+    m_codec->setEnabled(!needsH265);
+    m_codec->setToolTip(needsH265
+                            ? tr("H.264 is limited to %1 px wide; H.265 is required above that.")
+                                  .arg(OutputSettings::kH264MaxWidth)
+                            : QString());
 }
 
 void ExportOptionsDialog::showScope()
@@ -248,15 +316,18 @@ void ExportOptionsDialog::showScope()
     m_rangeMs = sc.rangeMs;
     const qint64 secs = sc.rangeMs / 1000;
     const QString clips = sc.clipCount > 1 ? tr("%n clips · ", nullptr, sc.clipCount) : QString();
+    const bool eq = equirect();
+    const QString detail = eq                 ? tr("360° equirectangular")
+                           : sc.keyCount == 0 ? tr("no keyframes — static forward view")
+                           : sc.keyCount == 1 ? tr("1 reframe keyframe")
+                                              : tr("%1 reframe keyframes").arg(sc.keyCount);
     m_summary->setText(tr("%1%2:%3 of footage · %4 · %5 fps")
                            .arg(clips)
                            .arg(secs / 60, 2, 10, QLatin1Char('0'))
                            .arg(secs % 60, 2, 10, QLatin1Char('0'))
-                           .arg(sc.keyCount == 0   ? tr("no keyframes — static forward view")
-                                : sc.keyCount == 1 ? tr("1 reframe keyframe")
-                                                   : tr("%1 reframe keyframes").arg(sc.keyCount))
+                           .arg(detail)
                            .arg(QString::number(m_fps, 'g', 5)));
-    const bool someKeyless = sc.keyCount > 0 && !sc.keylessClips.isEmpty();
+    const bool someKeyless = !eq && sc.keyCount > 0 && !sc.keylessClips.isEmpty();
     if (someKeyless) {
         constexpr int kMaxListed = 6;
         QStringList listed = sc.keylessClips.mid(0, kMaxListed);
@@ -267,8 +338,25 @@ void ExportOptionsDialog::showScope()
             QStringLiteral("<br>") + listed.join(QStringLiteral("<br>")));
     }
     m_form->setRowVisible(m_keyless, someKeyless);
+
+    const bool showEqNotice = eq && (sc.hasFlatClips || !sc.equirectSkipped.isEmpty());
+    if (showEqNotice) {
+        QStringList lines;
+        if (sc.hasFlatClips)
+            lines << tr("⚠ Flat video clips on the main track cannot be exported as 360° "
+                        "equirectangular. Remove them or select a 360° export range.");
+        if (!sc.equirectSkipped.isEmpty())
+            lines << tr("⚠ Skipped in 360° export (would distort on a sphere): %1.")
+                         .arg(sc.equirectSkipped.join(QStringLiteral(", ")));
+        m_equirectNotice->setText(lines.join(QStringLiteral("<br>")));
+    }
+    m_form->setRowVisible(m_equirectNotice, showEqNotice);
+    if (m_exportBtn)
+        m_exportBtn->setEnabled(!(eq && sc.hasFlatClips));
     updateRate();
 }
+
+bool ExportOptionsDialog::equirect() const { return m_format && m_format->currentData().toBool(); }
 
 int ExportOptionsDialog::outWidth() const { return m_resolution->currentData().toSize().width(); }
 

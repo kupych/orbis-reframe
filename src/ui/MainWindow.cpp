@@ -1233,13 +1233,18 @@ void MainWindow::setupMenus()
     m_editorActions += projectSettingsAction;
     fileMenu->addSeparator();
 
-    // File -> Export flat video… (disabled until a clip is open).
+    // File -> Export flat video… / Export 360° video… (disabled until a clip is open).
     m_exportAction =
         fileMenu->addAction(tr("&Export flat video…"), this, &MainWindow::exportFlatVideo);
     m_exportAction->setObjectName(QStringLiteral("exportAction"));
     m_exportAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
     m_exportAction->setIcon(theme::icon(QStringLiteral("upload")));
     m_exportAction->setEnabled(false);
+    m_export360Action = fileMenu->addAction(tr("Export &360° equirectangular…"), this,
+                                            &MainWindow::exportEquirectVideo);
+    m_export360Action->setObjectName(QStringLiteral("export360Action"));
+    m_export360Action->setIcon(theme::icon(QStringLiteral("upload")));
+    m_export360Action->setEnabled(false);
 
     // File -> Clip report…: any file, also one the app won't open.
     QAction *clipReportAction =

@@ -151,6 +151,11 @@ public:
         bool h265 = true;
         // HEVC Main 10 (OutputSettings::tenBit); H.265 only.
         bool tenBit = false;
+        // 360 equirectangular output (2:1) with Spherical Video V1 + V2
+        // metadata: skips the virtual camera, split screen, overlays and
+        // screen-space effects while preserving stitch, stabilization, colour
+        // grading / LUTs, privacy blur, timeline edits and audio.
+        bool equirect = false;
         qint64 bitrateKbps = 40000;
         // Equirect intermediate resolution (2:1). 0 => auto, per clip:
         // stitch::ExportStitchWidth (the full source sphere, >= 2*outWidth).

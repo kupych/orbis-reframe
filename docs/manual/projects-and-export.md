@@ -264,17 +264,25 @@ a part you pick on it) into a normal, flat MP4 video that plays anywhere.
 2. The dialog sums up what will be exported: the whole timeline or the part
    picked on it (see [What goes into the export](#what-goes-into-the-export)),
    how many clips, how long, how many reframe keyframes, and the frame rate.
-3. Pick the **Resolution**: the project's size is selected; the others have
-   the same aspect ratio.
-4. Pick the **Codec**:
+3. Pick the **Format**: **Flat video (reframed)** (default for
+   **File ▸ Export flat video…**) or **360° equirectangular (2:1)** (default
+   for **File ▸ Export 360° equirectangular…**; see
+   [Exporting 360° equirectangular video](#exporting-360-equirectangular-video)).
+4. Pick the **Resolution**: for flat video the project's size is selected and
+   the others keep the project's aspect ratio; for 360° equirectangular the
+   2:1 presets are offered (3840 × 1920, 5760 × 2880 and 7680 × 3840),
+   defaulting to the one closest to the source clips' sphere resolution.
+5. Pick the **Codec**:
    - **H.265 (HEVC)**: smaller files at the same quality. Plays on current
-     phones, computers and TVs, and YouTube accepts it.
+     phones, computers and TVs, and YouTube accepts it. Required above
+     4096 px wide (5760 × 2880 and 7680 × 3840).
    - **H.264**: plays on almost everything, including older devices and
-     some editing programs that don't take H.265. Files are larger.
-5. Pick the **Bit depth**: the project's is selected (see
+     some editing programs that don't take H.265. Files are larger, and
+     hardware H.264 encoding is limited to 4096 px wide.
+6. Pick the **Bit depth**: the project's is selected (see
    [8-bit or 10-bit](#project-settings)). **10-bit** needs H.265; with
    H.264 the export is 8-bit.
-6. Pick the **Quality**:
+7. Pick the **Quality**:
    - **Standard**: enough for uploading and further editing.
    - **Smaller file**: half Standard's bitrate, for sharing when size
      matters. Busy scenes, like trees and gravel rushing by, can look soft.
@@ -285,12 +293,12 @@ a part you pick on it) into a normal, flat MP4 video that plays anywhere.
    The box next to it shows the bitrate in Mbit/s, and **File size** the
    approximate size of the finished file. Your choice is remembered for the
    next export.
-7. Click **Export…** and choose where to save the file. It's suggested in
+8. Click **Export…** and choose where to save the file. It's suggested in
    the project's `exports/` folder, named after the project. A file of the
    project's own -- one of its clips, overlays or sound files, or the
    project file -- can't be chosen: saving over it would destroy it, so
    orbis-reframe says so and asks for another name.
-8. A progress window shows how far the export has come. **Cancel** stops it
+9. A progress window shows how far the export has come. **Cancel** stops it
    and deletes the unfinished file. An export that fails part-way deletes
    its unfinished file too.
 
@@ -303,6 +311,39 @@ can't decode it, for example) is exported with 8-bit precision inside the
 couldn't decode or stitch, most often because its memory was full: they were
 done on the processor, which gives the same picture but takes much longer
 (see [If it doesn't start](getting-started.md#if-it-doesnt-start)).
+
+### Exporting 360° equirectangular video
+
+**File ▸ Export 360° equirectangular…** (or picking **360° equirectangular (2:1)**
+in the **Format** row of the export dialog) exports the full stitched 360°
+sphere instead of a reframed flat view -- ready for YouTube 360, VR players,
+or compositing in another editor.
+
+- **Stitch and colour**: uses the exact same lens calibration, lens-guard
+  profile, seam handling, rolling-shutter correction, privacy blur, colour
+  grading, conversion LUTs and creative colour looks as the flat preview and
+  export.
+- **Stabilization**: with **Off**, the sphere keeps the camera's own
+  orientation frame by frame (useful when compositing multiple takes filmed
+  from one locked position). With **Lean follow**, **Horizon lock**,
+  **Direction lock** or **Custom**, the stabilizing rotation is applied to
+  the whole sphere.
+- **Timeline and audio**: trims, cuts, multiple 360° clips, speed changes,
+  export ranges and all audio tracks work as in a flat export.
+- **What is skipped**: reframe keyframes, view presets, tracking, split
+  screen, overlays, picture-in-picture, titles, gauges, transitions and
+  screen-space effects (sharpen, vignette, grain) don't apply to a sphere and
+  are left out (the dialog notes what is skipped when present). Flat video
+  clips on the main track cannot be exported as 360° equirectangular.
+- **Resolution and codec**: offers 2:1 presets (3840 × 1920, 5760 × 2880 and
+  7680 × 3840), defaulting to the one closest to the source clips. Widths
+  above 4096 px require **H.265 (HEVC)** because hardware H.264 encoders cap
+  at 4096 px wide; 10-bit HEVC Main 10 works on the GPU path as in flat
+  export.
+- **360° metadata**: writes both **Spherical Video V1** (the `uuid`
+  GSpherical XML box read by YouTube 360 and Google's spatial-media tools)
+  and **Spherical Video V2** (`st3d` monoscopic and `sv3d`/`proj`/`equi`
+  boxes) directly into the MP4 video track.
 
 ### What goes into the export
 

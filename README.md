@@ -241,6 +241,11 @@ no closed-source dependencies.
   timeline (**Export range**), to H.264/H.265 on the GPU's hardware encoder
   (NVENC on NVIDIA, VA-API or Vulkan video on AMD and Intel), with the
   overlays, titles and gauges composited in and the audio mixed.
+- **360° equirectangular export** (2:1 at 3840 × 1920, 5760 × 2880 or
+  7680 × 3840, 8-bit or 10-bit H.265) of the full stitched sphere with
+  per-clip stabilization, colour grading / LUTs, privacy blur, timeline cuts
+  and mixed audio, tagged with Spherical Video V1 and V2 metadata for
+  YouTube 360 and VR players.
 - Project settings: aspect ratio (16:9, 9:16, 1:1, 4:3), resolution, frame
   rate and bit depth (8-bit, or 10-bit as H.265 Main 10). The viewport is
   letterboxed to the chosen aspect.

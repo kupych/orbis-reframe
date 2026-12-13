@@ -299,6 +299,7 @@ void ReframeExportController::run(const Request &req)
     cfg.fps = req.fps;
     cfg.h265 = req.h265;
     cfg.ten_bit = req.tenBit;
+    cfg.spherical = req.equirect;
     cfg.bitrate_kbps = req.bitrateKbps;
     // An audio track only if there's something on the audio tracks.
     const bool withAudio = !req.mix.empty();
@@ -357,9 +358,11 @@ void ReframeExportController::run(const Request &req)
         return;
     }
     // Overlays: output frame k is timeline time k / fps (the audio mix's
-    // clock too).
-    auto insets = std::make_shared<exportpipe::InsetCompositor>(req.insets, req.outWidth,
-                                                                req.outHeight, req.fps);
+    // clock too). Skipped in 360 equirectangular mode where 2D overlays would
+    // be distorted on the sphere.
+    auto insets = std::make_shared<exportpipe::InsetCompositor>(
+        req.equirect ? std::vector<exportpipe::InsetClipJob>{} : req.insets, req.outWidth,
+        req.outHeight, req.fps);
     insets->setCancel(&m_cancel);
     if (!insets->empty())
         writer->setFrameHook([insets, fps = req.fps, k0](int64_t k, uint8_t *y, int ys, uint8_t *uv,
@@ -482,7 +485,8 @@ void ReframeExportController::run(const Request &req)
             probe = stitch::ClipProbe{};
         int eqW = req.stitchWidth;
         if (eqW <= 0)
-            eqW = stitch::ExportStitchWidth(probe.width, req.outWidth);
+            eqW =
+                req.equirect ? req.outWidth : stitch::ExportStitchWidth(probe.width, req.outWidth);
         // Conform: output frame k of this clip shows the source frame whose
         // time window [pts - half, pts + half) holds the source time of its
         // timeline time. A faster source (or speed > 1) drops frames, a
@@ -546,7 +550,8 @@ void ReframeExportController::run(const Request &req)
         src->SetSeamCorrection(c.seamCorrection);
         src->SetLensColour(c.lensColour);
         src->SetFlatTenBit(writer->tenBit());
-        applyPanes(*src, c, req.outWidth, req.outHeight);
+        if (!req.equirect)
+            applyPanes(*src, c, req.outWidth, req.outHeight);
         if (c.blur && !src->SetBlurQuads(c.blur)) {
             failClip(tr("This stitch can't apply the privacy blur."));
             return;
@@ -567,28 +572,40 @@ void ReframeExportController::run(const Request &req)
         // all-GPU stitch path is active (no CPU equirect->rectilinear pass,
         // no RGBA->YUV swscale).
         // Needs outW % 4 == 0 and outH % 2 == 0.
-        const bool gpuFlat =
-            src->GpuReframeAvailable() && (req.outWidth % 4) == 0 && (req.outHeight % 2) == 0;
+        const bool gpuDirect =
+            (req.equirect ? src->GpuViewAvailable() : src->GpuReframeAvailable()) &&
+            (req.outWidth % 4) == 0 && (req.outHeight % 2) == 0;
 
         // Pose + stab for a decoded frame, at that frame's source time (the
         // stab at the exact time).
-        auto poseAt = [&c](const orbiscore::FramePts &pts, view::Pose &pose, float stab[9]) {
-            if (c.poseAt)
-                c.poseAt(pts.ms, pose);
+        auto stabAt = [&c](const orbiscore::FramePts &pts, float stab[9]) {
             if (c.stab) {
                 float m[3][3];
                 c.stab->correctionMatrix(pts.sec(), m);
                 std::copy(&m[0][0], &m[0][0] + 9, stab);
             }
         };
+        auto poseAt = [&c, &stabAt](const orbiscore::FramePts &pts, view::Pose &pose,
+                                    float stab[9]) {
+            if (c.poseAt)
+                c.poseAt(pts.ms, pose);
+            stabAt(pts, stab);
+        };
 
         int64_t written = skip[i]; // of the clip's frames, those before the window included
         // The grade with the film grain's frame: the timeline frame the
         // next picture is written at first. A picture repeated (a slower
-        // source, slow motion) keeps its grain.
+        // source, slow motion) keeps its grain. In equirect mode keep colour
+        // adjustments, conversion LUT and look LUT only (no screen-space
+        // vignette / grain / sharpen).
         color::Grade grade = c.colorGrade;
+        if (req.equirect) {
+            grade.effects = fx::Render{};
+            grade.setLook(grade.look, grade.lookMix);
+        }
         auto gradeNext = [&]() -> const color::Grade * {
-            grade.effects.setFrame(uint32_t(firstFrame[i] + written));
+            if (!req.equirect)
+                grade.effects.setFrame(uint32_t(firstFrame[i] + written));
             return &grade;
         };
         // How many of this clip's next output frames the source frame at
@@ -610,25 +627,33 @@ void ReframeExportController::run(const Request &req)
         std::vector<exportpipe::PaneView> lastPanes;
         bool lastPosed = false; // lastPose / lastStab / lastPanes are lastEq's
         auto putLast = [&](int64_t reps) {
-            if (!gpuFlat && !lastPosed && reps > 0) {
+            if (!gpuDirect && !lastPosed && reps > 0) {
                 checkDepth(false);
                 static constexpr float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
                 std::copy(std::begin(kIdentity), std::end(kIdentity), lastStab);
                 lastPose = view::Pose{};
-                poseAt({lastEq.timestamp_ms, lastEq.timestamp_us}, lastPose, lastStab);
-                lastPanes =
-                    paneViews(c, req.outWidth, req.outHeight, lastEq.timestamp_ms, lastPose);
+                if (req.equirect) {
+                    stabAt({lastEq.timestamp_ms, lastEq.timestamp_us}, lastStab);
+                } else {
+                    poseAt({lastEq.timestamp_ms, lastEq.timestamp_us}, lastPose, lastStab);
+                    lastPanes =
+                        paneViews(c, req.outWidth, req.outHeight, lastEq.timestamp_ms, lastPose);
+                }
                 lastPosed = true;
             }
             for (int64_t r = 0; r < reps; ++r) {
                 ++outFrames;
                 bool added;
-                if (gpuFlat)
+                if (gpuDirect)
                     added = lastFlat.p010
                                 ? writer->addP010Frame(lastFlat.data.data(), lastFlat.width,
                                                        lastFlat.height, err)
                                 : writer->addNv12Frame(lastFlat.data.data(), lastFlat.width,
                                                        lastFlat.height, err);
+                else if (req.equirect)
+                    added = writer->addSphericalEquirectFrame(
+                        lastEq.rgba.data(), lastEq.width, lastEq.height,
+                        c.stab ? lastStab : nullptr, gradeNext(), err);
                 else
                     added = lastPanes.empty() ? writer->addEquirectFrame(
                                                     lastEq.rgba.data(), lastEq.width, lastEq.height,
@@ -652,9 +677,11 @@ void ReframeExportController::run(const Request &req)
                 break;
             }
 
-            if (gpuFlat) {
+            if (gpuDirect) {
                 stitch::FlatFrame ff =
-                    src->ReadFlatFrame(req.outWidth, req.outHeight, poseAt, gradeNext());
+                    req.equirect
+                        ? src->ReadEquirectFrame(req.outWidth, req.outHeight, stabAt, gradeNext())
+                        : src->ReadFlatFrame(req.outWidth, req.outHeight, poseAt, gradeNext());
                 if (ff.data.empty()) { // clean end-of-clip, or error
                     const std::string &e = src->GetLastError();
                     if (!e.empty()) {
