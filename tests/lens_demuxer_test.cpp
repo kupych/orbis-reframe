@@ -1037,6 +1037,178 @@ void testPartCodedUnlike(const std::string &a, const std::string &b, const std::
     std::filesystem::remove(a2);
 }
 
+// Chapters from cameras such as the Insta360 X5 can differ only in their HEVC
+// SPS VUI HRD bit_rate_value_minus1 while remaining decode-identical.
+// CompareLensStreams accepts HRD-only differences (even across Exp-Golomb
+// length changes) and still rejects any non-HRD difference.
+void testHevcSpsHrdTolerance()
+{
+    std::printf("  HEVC SPS VUI HRD-only differences: accepted; non-HRD differences: refused\n");
+    struct BitWriter {
+        std::vector<uint8_t> bytes;
+        int bitPos = 0;
+        void putBit(uint32_t bit)
+        {
+            if ((bitPos & 7) == 0)
+                bytes.push_back(0);
+            if (bit & 1u)
+                bytes.back() |= uint8_t(1u << (7 - (bitPos & 7)));
+            ++bitPos;
+        }
+        void putBits(uint32_t v, int n)
+        {
+            for (int i = n - 1; i >= 0; --i)
+                putBit((v >> i) & 1u);
+        }
+        void putUe(uint32_t v)
+        {
+            const uint32_t code = v + 1;
+            int len = 0;
+            for (uint32_t t = code; t > 1; t >>= 1)
+                ++len;
+            for (int i = 0; i < len; ++i)
+                putBit(0);
+            putBits(code, len + 1);
+        }
+        void putRbspTrailing()
+        {
+            putBit(1);
+            while (bitPos & 7)
+                putBit(0);
+        }
+    };
+
+    auto makeHvcc = [](uint32_t bitRateMinus1, bool fullRange, uint8_t ppsByte) {
+        BitWriter bw;
+        bw.putBits(0, 4); // sps_video_parameter_set_id
+        bw.putBits(0, 3); // sps_max_sub_layers_minus1
+        bw.putBit(1);     // sps_temporal_id_nesting_flag
+        for (int i = 0; i < 12; ++i)
+            bw.putBits(0, 8); // profile_tier_level(1, 0): 96 bits
+        bw.putUe(0);          // sps_seq_parameter_set_id
+        bw.putUe(1);          // chroma_format_idc = 4:2:0
+        bw.putUe(3840);       // pic_width_in_luma_samples
+        bw.putUe(3840);       // pic_height_in_luma_samples
+        bw.putBit(0);         // conformance_window_flag
+        bw.putUe(0);          // bit_depth_luma_minus8
+        bw.putUe(0);          // bit_depth_chroma_minus8
+        bw.putUe(4);          // log2_max_pic_order_cnt_lsb_minus4
+        bw.putBit(0);         // sps_sub_layer_ordering_info_present_flag
+        bw.putUe(1);          // max_dec_pic_buffering_minus1
+        bw.putUe(0);          // max_num_reorder_pics
+        bw.putUe(0);          // max_latency_increase_plus1
+        for (int i = 0; i < 6; ++i)
+            bw.putUe(0); // log2_min/diff CB/TB + max_transform_hierarchy_depth
+        bw.putBit(0);    // scaling_list_enabled_flag
+        bw.putBit(0);    // amp_enabled_flag
+        bw.putBit(1);    // sample_adaptive_offset_enabled_flag
+        bw.putBit(0);    // pcm_enabled_flag
+        bw.putUe(0);     // num_short_term_ref_pic_sets
+        bw.putBit(0);    // long_term_ref_pics_present_flag
+        bw.putBit(1);    // sps_temporal_mvp_enabled_flag
+        bw.putBit(1);    // strong_intra_smoothing_enabled_flag
+        bw.putBit(1);    // vui_parameters_present_flag
+        bw.putBit(0);    // aspect_ratio_info_present_flag
+        bw.putBit(0);    // overscan_info_present_flag
+        bw.putBit(1);    // video_signal_type_present_flag
+        bw.putBits(5, 3);
+        bw.putBit(fullRange ? 1u : 0u);
+        bw.putBit(0); // colour_description_present_flag
+        bw.putBit(0); // chroma_loc_info_present_flag
+        bw.putBits(0, 3);
+        bw.putBit(0); // default_display_window_flag
+        bw.putBit(1); // vui_timing_info_present_flag
+        bw.putBits(1001, 32);
+        bw.putBits(30000, 32);
+        bw.putBit(0); // vui_poc_proportional_to_timing_flag
+        bw.putBit(1); // vui_hrd_parameters_present_flag
+        // hrd_parameters(1, 0)
+        bw.putBit(1); // nal_hrd_parameters_present_flag
+        bw.putBit(1); // vcl_hrd_parameters_present_flag
+        bw.putBit(0); // sub_pic_hrd_params_present_flag
+        bw.putBits(0, 8);
+        bw.putBits(0, 15);
+        bw.putBit(1); // fixed_pic_rate_general_flag[0]
+        bw.putUe(0);  // elemental_duration_in_tc_minus1[0]
+        bw.putUe(0);  // cpb_cnt_minus1[0]
+        for (int k = 0; k < 2; ++k) {
+            bw.putUe(bitRateMinus1);
+            bw.putUe(1000);
+            bw.putBit(0);
+        }
+        bw.putBit(0); // bitstream_restriction_flag
+        bw.putBit(0); // sps_extension_present_flag
+        bw.putRbspTrailing();
+
+        // Wrap RBSP into EBSP with 2-byte SPS NAL header (type 33 -> 0x42, 0x01).
+        std::vector<uint8_t> sps{0x42, 0x01};
+        int zeros = 0;
+        for (uint8_t b : bw.bytes) {
+            if (zeros == 2 && b <= 3) {
+                sps.push_back(0x03);
+                zeros = 0;
+            }
+            sps.push_back(b);
+            zeros = (b == 0) ? zeros + 1 : 0;
+        }
+
+        // Minimal hvcC with 2 arrays: SPS (33) and PPS (34).
+        std::vector<uint8_t> hvcc(23, 0);
+        hvcc[0] = 1;  // configurationVersion
+        hvcc[21] = 3; // lengthSizeMinusOne = 3
+        hvcc[22] = 2; // numOfArrays
+        auto appendArray = [&](uint8_t nalType, const std::vector<uint8_t> &nal) {
+            hvcc.push_back(uint8_t(0x80u | nalType));
+            hvcc.push_back(0);
+            hvcc.push_back(1);
+            hvcc.push_back(uint8_t(nal.size() >> 8));
+            hvcc.push_back(uint8_t(nal.size() & 0xFF));
+            hvcc.insert(hvcc.end(), nal.begin(), nal.end());
+        };
+        appendArray(33, sps);
+        appendArray(34, {0x44, 0x01, ppsByte});
+        return hvcc;
+    };
+
+    auto makeStream = [](std::vector<uint8_t> &extradata, AVCodecParameters &par, AVStream &st) {
+        par = {};
+        par.codec_id = AV_CODEC_ID_HEVC;
+        par.width = 3840;
+        par.height = 3840;
+        par.format = AV_PIX_FMT_YUV420P;
+        par.extradata = extradata.data();
+        par.extradata_size = int(extradata.size());
+        st = {};
+        st.codecpar = &par;
+        st.time_base = AVRational{1, 30000};
+    };
+
+    std::vector<uint8_t> base = makeHvcc(61438, false, 0xAA);
+    std::vector<uint8_t> diffHrdSameLen = makeHvcc(60958, false, 0xAA);
+    std::vector<uint8_t> diffHrdDiffLen = makeHvcc(500, false, 0xAA);
+    std::vector<uint8_t> diffRange = makeHvcc(61438, true, 0xAA);
+    std::vector<uint8_t> diffPps = makeHvcc(61438, false, 0xBB);
+
+    AVCodecParameters pa{}, pb{};
+    AVStream sa{}, sb{};
+    makeStream(base, pa, sa);
+
+    makeStream(diffHrdSameLen, pb, sb);
+    CHECK(orbiscore::CompareLensStreams(&sa, &sb).empty());
+
+    makeStream(diffHrdDiffLen, pb, sb);
+    CHECK(diffHrdDiffLen.size() != base.size());
+    CHECK(orbiscore::CompareLensStreams(&sa, &sb).empty());
+
+    makeStream(diffRange, pb, sb);
+    const auto rangeDiff = orbiscore::CompareLensStreams(&sa, &sb);
+    CHECK(rangeDiff.size() == 1 && rangeDiff[0].field == "codec header");
+
+    makeStream(diffPps, pb, sb);
+    const auto ppsDiff = orbiscore::CompareLensStreams(&sa, &sb);
+    CHECK(ppsDiff.size() == 1 && ppsDiff[0].field == "codec header");
+}
+
 } // namespace
 
 // FisheyeDemux on a VA-API device: the same RGB as the software decoder,
@@ -1142,6 +1314,7 @@ int main()
     testMissingFrames(dir.string());
     testPhotoSeries(dir.string());
     testPartCodedUnlike(a, b, dir.string());
+    testHevcSpsHrdTolerance();
     testFrameState();
     testVaapi(dir.string());
     if (!g_failures)
