@@ -1470,6 +1470,72 @@ FlatFrame NativeStitchSource::ReadFlatFrame(int outW, int outH, const FramePoseF
     return frame;
 }
 
+FlatFrame NativeStitchSource::ReadEquirectFrame(int outW, int outH, const FrameStabFn &stabAt,
+                                                const color::Grade *colorGrade)
+{
+    blur_refused_ = false;
+    if (!resumeForRead())
+        return FlatFrame{};
+    if (!GpuViewAvailable()) {
+        last_error_ = "ReadEquirectFrame without the fused GPU view path";
+        return FlatFrame{};
+    }
+    ReleaseHeldPair();
+    AVFrame *f0 = nullptr;
+    AVFrame *f1 = nullptr;
+    orbiscore::FramePts pts{};
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool got = readPairVk(f0, f1, &pts, err);
+    last_timing_ = ReadTiming{};
+    last_timing_.decodeMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!got) {
+        last_error_ = err; // empty at EOS
+        return FlatFrame{};
+    }
+    resume_from_us_ = last_clip_us_ + 1;
+
+    orbiscore::VulkanLensFrame lf0, lf1;
+    vdec_->lockPair(f0, f1, lf0, lf1);
+
+    float stab[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    if (stabAt)
+        stabAt(pts, stab);
+    std::string gerr;
+    render::VulkanLensInput in0 = toRenderInput(lf0), in1 = toRenderInput(lf1);
+    orbiscore::StitchGpuParams params = paramsWithSeam(pts, in0, in1);
+    render::VulkanLensOutcome oc0 = asIs(in0), oc1 = asIs(in1);
+    std::string blurErr;
+    const bool blurred = blurQuadsAt(pts, params, blurErr);
+
+    FlatFrame frame;
+    frame.p010 = flat_ten_bit_;
+    const auto fmt = frame.p010 ? render::VulkanFisheyeStitcher::ViewFormat::P010
+                                : render::VulkanFisheyeStitcher::ViewFormat::Nv12;
+    const bool ok =
+        blurred && gpu_->renderEquirectVk(in0, in1, params, outW, outH, stab, colorGrade, fmt,
+                                          frame.data, &oc0, &oc1, gerr);
+    vdec_->unlockPair(f0, f1, toResult(oc0), toResult(oc1));
+    vdec_->freeFrame(f0);
+    vdec_->freeFrame(f1);
+
+    if (!blurred) {
+        refuseFrame(std::move(blurErr));
+        return FlatFrame{};
+    }
+    if (!ok) {
+        last_error_ = "GPU renderEquirectVk failed: " + gerr;
+        return FlatFrame{};
+    }
+    copyGpuTiming();
+    frame.timestamp_ms = pts.ms;
+    frame.timestamp_us = pts.us;
+    frame.width = outW;
+    frame.height = outH;
+    return frame;
+}
+
 Frame NativeStitchSource::ReadViewFrame(int outW, int outH, const FramePoseFn &perFrame,
                                         const color::Grade *colorGrade)
 {

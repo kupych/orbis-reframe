@@ -55,6 +55,7 @@ set(SHADER_SOURCES
     src/render/shaders/fisheye_stitch_nv12.comp
     src/render/shaders/reframe_reproject.comp
     src/render/shaders/fisheye_view_nv12.comp
+    src/render/shaders/fisheye_equirect_nv12.comp
     src/render/shaders/seam_flow.comp
     src/render/shaders/sharpen.comp
     src/render/shaders/inset.frag
@@ -127,6 +128,8 @@ foreach(SHADER src/render/shaders/equirect.frag src/render/shaders/fisheye_view.
 endforeach()
 # A flat clip's picture (and an inset's) with its clip's effects.
 orbis_shader_variant(src/render/shaders/inset.frag fx EFFECTS)
+# Fused equirectangular export with a clip's creative colour look LUT.
+orbis_shader_variant(src/render/shaders/fisheye_equirect_nv12.comp fx EFFECTS)
 add_custom_target(shaders DEPENDS ${SHADER_HEADERS})
 
 # --- render_shaders: the SPIR-V above, compiled in. No Qt, no Vulkan link --
@@ -486,6 +489,8 @@ if(FFMPEG_FOUND)
         src/export/ReframeFlatten.cpp
         src/export/ReframeRenderer.h
         src/export/ReframeRenderer.cpp
+        src/export/SpatialMetadata.h
+        src/export/SpatialMetadata.cpp
         # Flat video insets -- decode, and composite into the output.
         src/export/FlatVideoReader.h
         src/export/FlatVideoReader.cpp

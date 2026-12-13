@@ -871,6 +871,9 @@ VulkanFisheyeStitcher::~VulkanFisheyeStitcher()
         for (VkPipeline p : d->rfVariants)
             if (p)
                 vkDestroyPipeline(d->device, p, nullptr);
+        for (VkPipeline p : d->eqPipelines)
+            if (p)
+                vkDestroyPipeline(d->device, p, nullptr);
         if (d->vwPipeLayout)
             vkDestroyPipelineLayout(d->device, d->vwPipeLayout, nullptr);
         if (d->rfPipeline)
@@ -1468,6 +1471,43 @@ VkPipeline VulkanFisheyeStitcher::Impl::viewPassPipeline(bool reframe, bool shap
     if (p)
         return p;
     return v == 3 ? viewPassPipeline(reframe, true, false) : plain;
+}
+
+VkPipeline VulkanFisheyeStitcher::Impl::equirectPassPipeline(bool hasLook)
+{
+    const int idx = (hasLook && effects.ready()) ? 1 : 0;
+    VkPipeline &p = eqPipelines[idx];
+    bool &failed = eqPipelineFailed[idx];
+    if (!p && !failed) {
+        const shaders::Spirv spv =
+            idx == 1 ? shaders::fisheyeEquirectNv12CompFx() : shaders::fisheyeEquirectNv12Comp();
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = spv.bytes;
+        smi.pCode = spv.code;
+        VkShaderModule module = VK_NULL_HANDLE;
+        VkResult r = vkCreateShaderModule(device, &smi, nullptr, &module);
+        if (r == VK_SUCCESS) {
+            VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpi.stage.module = module;
+            cpi.stage.pName = "main";
+            cpi.layout = vwPipeLayout;
+            r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &p);
+            vkDestroyShaderModule(device, module, nullptr);
+        }
+        if (r != VK_SUCCESS) {
+            p = VK_NULL_HANDLE;
+            failed = true;
+            std::fprintf(stderr,
+                         "[VulkanFisheyeStitcher] the equirect pass's %s build failed "
+                         "(VkResult %d)\n",
+                         idx == 1 ? "look" : "plain", r);
+        }
+    }
+    if (p)
+        return p;
+    return idx == 1 ? equirectPassPipeline(false) : VK_NULL_HANDLE;
 }
 
 bool VulkanFisheyeStitcher::lensExportReady() const { return m_ready && d->nv12 && d->getMemoryFd; }

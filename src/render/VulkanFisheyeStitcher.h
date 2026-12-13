@@ -258,6 +258,18 @@ public:
                       ViewFormat fmt, std::vector<uint8_t> &out, VulkanLensOutcome *r0,
                       VulkanLensOutcome *r1, std::string &err);
 
+    // Fused 360 equirectangular render: the full 2:1 sphere straight from the
+    // NV12/P010 fisheye pair into tightly-packed BT.709 NV12, P010 (10-bit),
+    // or RGBA8. `stab` (row-major 3x3, nullptr => identity) rotates the whole
+    // sphere; `colorGrade` applies exposure/contrast/saturation/temperature,
+    // conversion LUT and creative look LUT (screen-space effects are skipped).
+    // outW must be a multiple of 4, outH of 2. Requires viewReady().
+    bool renderEquirectVk(const VulkanLensInput &f0, const VulkanLensInput &f1,
+                          const orbiscore::StitchGpuParams &params, int outW, int outH,
+                          const float stab[9], const color::Grade *colorGrade, ViewFormat fmt,
+                          std::vector<uint8_t> &out, VulkanLensOutcome *r0, VulkanLensOutcome *r1,
+                          std::string &err);
+
     // Several RGBA views of one pair in one submission, into one
     // canvasW x canvasH RGBA8 buffer (rows canvasW pixels long), cleared to
     // `clearRgba` (R in the low byte) first. Each view: its pose as above, its

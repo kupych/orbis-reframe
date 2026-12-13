@@ -11,16 +11,22 @@
 // hardware encoder.
 
 #include "ReframeFlatten.h"
+#include "ReframeRenderer.h"
 #include "support/FfmpegFaults.h"
 
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/spherical.h>
+#include <libavutil/stereo3d.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -46,6 +52,10 @@ constexpr int kFrames = 30;
 struct Seen {
     int videoPackets = 0;
     double videoSeconds = -1.0;
+    bool hasSpherical = false;
+    AVSphericalProjection projection = AV_SPHERICAL_RECTILINEAR;
+    bool hasStereo3d = false;
+    AVStereo3DType stereoType = AV_STEREO3D_SIDEBYSIDE;
 };
 
 bool probe(const std::string &path, Seen &seen)
@@ -65,6 +75,18 @@ bool probe(const std::string &path, Seen &seen)
     const AVStream *st = fmt->streams[v];
     if (st->duration != AV_NOPTS_VALUE)
         seen.videoSeconds = st->duration * av_q2d(st->time_base);
+    if (const AVPacketSideData *sd = av_packet_side_data_get(
+            st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, AV_PKT_DATA_SPHERICAL);
+        sd && sd->size >= sizeof(AVSphericalMapping)) {
+        seen.hasSpherical = true;
+        seen.projection = reinterpret_cast<const AVSphericalMapping *>(sd->data)->projection;
+    }
+    if (const AVPacketSideData *sd = av_packet_side_data_get(
+            st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, AV_PKT_DATA_STEREO3D);
+        sd && sd->size >= sizeof(AVStereo3D)) {
+        seen.hasStereo3d = true;
+        seen.stereoType = reinterpret_cast<const AVStereo3D *>(sd->data)->type;
+    }
     AVPacket *pkt = av_packet_alloc();
     while (av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == v && !(pkt->flags & AV_PKT_FLAG_DISCARD))
@@ -120,6 +142,100 @@ void runCase(const std::filesystem::path &dir, bool h265, double fps, bool audio
                 seen.videoPackets, seen.videoSeconds, kFrames, want);
     CHECK(seen.videoPackets == kFrames);
     CHECK(std::abs(seen.videoSeconds - want) < 0.5 / fps);
+    CHECK(!seen.hasSpherical);
+}
+
+// Spherical 360 equirectangular export: writes both Spherical Video V2
+// (st3d mono, sv3d/proj/equi) and Spherical Video V1 (uuid GSpherical XML)
+// into the video track while keeping exact frame count and duration.
+void runSphericalCase(const std::filesystem::path &dir)
+{
+    constexpr int eqW = 320;
+    constexpr int eqH = 160;
+    exportpipe::FlattenConfig cfg;
+    cfg.out_path = (dir / "spherical-360.mp4").string();
+    cfg.out_w = eqW;
+    cfg.out_h = eqH;
+    cfg.fps = 30.0;
+    cfg.h265 = true;
+    cfg.spherical = true;
+    cfg.bitrate_kbps = 2000;
+
+    exportpipe::FlattenWriter w;
+    std::string err;
+    if (!w.open(cfg, err)) {
+        std::printf("FAIL  spherical-360.mp4: open: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+    std::vector<uint8_t> eqRgba(static_cast<size_t>(eqW) * eqH * 4, 128);
+    for (int i = 0; i < kFrames; ++i)
+        CHECK(w.addSphericalEquirectFrame(eqRgba.data(), eqW, eqH, nullptr, nullptr, err));
+    CHECK(w.finish(err) == kFrames);
+
+    Seen seen;
+    CHECK(probe(cfg.out_path, seen));
+    CHECK(seen.videoPackets == kFrames);
+    CHECK(seen.hasSpherical);
+    CHECK(seen.projection == AV_SPHERICAL_EQUIRECTANGULAR);
+    CHECK(seen.hasStereo3d);
+    CHECK(seen.stereoType == AV_STEREO3D_2D);
+
+    // Verify Spherical Video V1 uuid box + GSpherical XML are present in the MP4.
+    std::ifstream in(cfg.out_path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    static constexpr unsigned char kUuid[16] = {
+        0xff, 0xcc, 0x82, 0x63, 0xf8, 0x55, 0x4a, 0x93,
+        0x88, 0x14, 0x58, 0x7a, 0x02, 0x52, 0x1f, 0xdd,
+    };
+    const std::string uuidStr(reinterpret_cast<const char *>(kUuid), 16);
+    CHECK(bytes.find("uuid" + uuidStr) != std::string::npos);
+    CHECK(bytes.find("<GSpherical:Spherical>true</GSpherical:Spherical>") != std::string::npos);
+    CHECK(bytes.find("<GSpherical:Stitched>true</GSpherical:Stitched>") != std::string::npos);
+    CHECK(bytes.find("<GSpherical:ProjectionType>equirectangular</GSpherical:ProjectionType>") !=
+          std::string::npos);
+    CHECK(
+        bytes.find("<GSpherical:StitchingSoftware>orbis-reframe</GSpherical:StitchingSoftware>") !=
+        std::string::npos);
+}
+
+// CPU equirectangular render: identity preserves pixels exactly, a +90 deg
+// yaw rotation shifts the equator by W/4 columns, and colour grade applies.
+void testRenderEquirect()
+{
+    constexpr int w = 64, h = 32;
+    std::vector<uint8_t> src(w * h * 4, 0);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t *p = &src[(y * w + x) * 4];
+            p[0] = static_cast<uint8_t>((x * 4) & 0xFF);
+            p[1] = static_cast<uint8_t>((y * 8) & 0xFF);
+            p[2] = 100;
+            p[3] = 255;
+        }
+    std::vector<uint8_t> out(w * h * 4, 0);
+    exportpipe::RenderEquirect(src.data(), w, h, out.data(), w, h, nullptr, nullptr);
+    CHECK(out == src);
+
+    // 90 deg rotation about +Y: (x, y, z) -> (z, y, -x), shifting lon by +pi/2
+    // (+w/4 columns) along the equator.
+    static constexpr float kYaw90[9] = {0, 0, 1, 0, 1, 0, -1, 0, 0};
+    exportpipe::RenderEquirect(src.data(), w, h, out.data(), w, h, kYaw90, nullptr);
+    const int row = h / 2;
+    const int dstX =
+        w / 2; // lon = 0 -> dir (0, 0, -1) -> stab*dir = (-1, 0, 0) -> lon = -pi/2 (x = w/4)
+    const int expectedSrcX = w / 4;
+    const uint8_t *got = &out[(row * w + dstX) * 4];
+    const uint8_t *want = &src[(row * w + expectedSrcX) * 4];
+    CHECK(std::abs(int(got[0]) - int(want[0])) <= 4);
+    CHECK(std::abs(int(got[1]) - int(want[1])) <= 4);
+    CHECK(got[2] == 100);
+
+    // Colour grade (+1 EV doubles midtones, clamped to 255).
+    color::Grade g;
+    g.adjust[0] = 1.0f;
+    exportpipe::RenderEquirect(src.data(), w, h, out.data(), w, h, nullptr, &g);
+    CHECK(out[(row * w + 10) * 4 + 2] == 200);
 }
 
 exportpipe::FlattenConfig faultConfig(const std::filesystem::path &dir, bool audio)
@@ -267,10 +383,12 @@ int main()
         std::filesystem::temp_directory_path() / "orbis_flatten_writer_test";
     std::filesystem::create_directories(dir);
 
+    testRenderEquirect();
     for (bool h265 : {true, false})
         for (double fps : {30000.0 / 1001.0, 25.0})
             runCase(dir, h265, fps, false);
     runCase(dir, true, 30000.0 / 1001.0, true);
+    runSphericalCase(dir);
     testOpenFaults(dir);
     testWriteFaults(dir);
 

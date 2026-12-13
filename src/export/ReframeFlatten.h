@@ -55,6 +55,10 @@ struct FlattenConfig {
     // encoder opens Main 10 the writer falls back to 8 bits rather than
     // fail: tenBit() / tenBitFallback() say so.
     bool ten_bit = false;
+    // Tag the MP4 video track as 360 equirectangular: writes Spherical Video
+    // V2 boxes (st3d mono, sv3d/proj/equi) through FFmpeg's muxer and injects
+    // the Spherical Video V1 uuid GSpherical XML box in finish().
+    bool spherical = false;
     int64_t bitrate_kbps = 40000;
     // Optional AAC audio stream, fed through FlattenWriter::addAudio().
     // audio_sample_rate 0 => video-only output (no audio stream at all).
@@ -118,6 +122,12 @@ public:
     bool addEquirectPanes(const uint8_t *eqRgba, int eqW, int eqH,
                           const std::vector<PaneView> &panes, uint32_t fillRgba,
                           const float stab[9], const color::Grade *colorGrade, std::string &err);
+
+    // Stabilize and grade an in-memory RGBA equirect frame into an
+    // equirectangular output frame (RenderEquirect) and encode it. CPU
+    // fallback for 360 equirectangular export.
+    bool addSphericalEquirectFrame(const uint8_t *eqRgba, int eqW, int eqH, const float stab[9],
+                                   const color::Grade *colorGrade, std::string &err);
 
     // Encode one already-reprojected tightly-packed NV12 frame (Y plane w*h,
     // then interleaved UV w*h/2), advancing the shared output PTS. For callers

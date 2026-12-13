@@ -60,6 +60,14 @@ void RenderRectilinearPanes(const uint8_t *eqRgba, int eqW, int eqH, uint8_t *ou
                             int outH, const std::vector<PaneView> &panes, uint32_t fillRgba,
                             const ReframeView &view);
 
+// Reproject / stabilize an 8-bit RGBA equirect frame (eqW x eqH) into an
+// 8-bit RGBA equirect frame (outW x outH), applying the sphere-frame
+// stabilization matrix `stab` (row-major 3x3, nullptr => identity) and
+// per-pixel colour grading / LUT / look LUT (`colorGrade`, nullptr => neutral;
+// screen-space effects are skipped). Matches fisheye_equirect_nv12.comp.
+void RenderEquirect(const uint8_t *eqRgba, int eqW, int eqH, uint8_t *outRgba, int outW, int outH,
+                    const float stab[9], const color::Grade *colorGrade);
+
 // Apply a colour grade (as ReframeView::colorGrade) to `pixels` interleaved
 // 8-bit RGBA pixels in place -- the same formula RenderRectilinear grades
 // with. A neutral grade is a no-op. Without its effects: they need to know

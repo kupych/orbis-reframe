@@ -147,6 +147,15 @@ public:
     FlatFrame ReadFlatFrame(int outW, int outH, const FramePoseFn &perFrame,
                             const color::Grade *colorGrade = nullptr);
 
+    // Reads the next lens pair and renders the full 2:1 stabilized
+    // equirectangular sphere straight to NV12 (or P010 when SetFlatTenBit(true))
+    // on the GPU. `stabAt` receives the decoded frame's exact timestamp and
+    // writes a row-major 3x3 de-rotation matrix (prefilled with identity).
+    // Requires GpuViewAvailable(), outW % 4 == 0, outH % 2 == 0.
+    using FrameStabFn = std::function<void(const orbiscore::FramePts &pts, float stab[9])>;
+    FlatFrame ReadEquirectFrame(int outW, int outH, const FrameStabFn &stabAt,
+                                const color::Grade *colorGrade = nullptr);
+
     // ReadFlatFrame renders P010 instead of NV12 where it can (the 10-bit
     // export). Off by default.
     void SetFlatTenBit(bool on) { flat_ten_bit_ = on; }

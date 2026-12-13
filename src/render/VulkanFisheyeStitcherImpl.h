@@ -561,10 +561,15 @@ struct VulkanFisheyeStitcher::Impl {
     VkPipeline rfVariants[4] = {};
     VkPipeline vwVariants[4] = {};
     bool rfVariantFailed[4] = {}, vwVariantFailed[4] = {};
+    // Fused fisheye -> equirectangular export pipelines (plain, and with
+    // EFFECTS for a clip's creative look LUT), built lazily on vwPipeLayout.
+    VkPipeline eqPipelines[2] = {};
+    bool eqPipelineFailed[2] = {};
     // The pipeline of the reproject (`reframe`) or view pass for a view,
     // `shaped` (view::Lens::shaped) or not, with the clip's `effects`
     // (fx::Render::any) or not.
     VkPipeline viewPassPipeline(bool reframe, bool shaped, bool effects = false);
+    VkPipeline equirectPassPipeline(bool hasLook);
 
     // (Re)allocate the host-visible flat output buffer to hold `bytes`. Grows
     // only, so switching NV12 <-> RGBA or sizes doesn't thrash.

@@ -23,6 +23,7 @@ Spirv fisheyeStitchComp();
 Spirv fisheyeStitchNv12Comp();
 Spirv reframeReprojectComp();
 Spirv fisheyeViewNv12Comp();
+Spirv fisheyeEquirectNv12Comp();
 Spirv seamFlowComp();
 // The sharpen on a clip's canvas, then the effects after it
 // (render::VulkanSharpen).
@@ -46,5 +47,6 @@ Spirv fisheyeViewFragShapeFx();
 Spirv reframeReprojectCompShapeFx();
 Spirv fisheyeViewNv12CompShapeFx();
 Spirv insetFragFx();
+Spirv fisheyeEquirectNv12CompFx();
 
 } // namespace render::shaders

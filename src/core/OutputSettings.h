@@ -76,6 +76,36 @@ struct OutputSettings {
     // The "1080p-class" entry of each preset list.
     static constexpr int defaultPresetIndex() { return 1; }
 
+    // NVENC H.264 maximum frame width; wider exports require H.265.
+    static constexpr int kH264MaxWidth = 4096;
+
+    // 2:1 equirectangular 360 export presets, smallest first.
+    static std::span<const Size> equirectPresets()
+    {
+        static constexpr Size kEquirect[] = {{3840, 1920}, {5760, 2880}, {7680, 3840}};
+        return kEquirect;
+    }
+
+    // Best-matching equirectangular preset for a source lens width (full
+    // sphere width is 2 * lensWidth, e.g. 3840 px/lens -> 7680x3840, 2880 ->
+    // 5760x2880, 1920 -> 3840x1920). Picks the nearest preset to avoid
+    // unnecessary upscaling.
+    static Size defaultEquirectSize(int lensWidth)
+    {
+        const auto list = equirectPresets();
+        const int target = lensWidth > 0 ? 2 * lensWidth : 5760;
+        Size best = list.front();
+        int bestDiff = std::abs(best.w - target);
+        for (const Size &s : list) {
+            const int diff = std::abs(s.w - target);
+            if (diff < bestDiff) {
+                best = s;
+                bestDiff = diff;
+            }
+        }
+        return best;
+    }
+
     // Common delivery rates, offered after "Match first clip" (fps = 0).
     static std::span<const double> fpsPresets()
     {

@@ -341,6 +341,71 @@ void RenderRectilinearPanes(const uint8_t *eqRgba, int eqW, int eqH, uint8_t *ou
     }
 }
 
+void RenderEquirect(const uint8_t *eqRgba, int eqW, int eqH, uint8_t *outRgba, int outW, int outH,
+                    const float stab[9], const color::Grade *colorGrade)
+{
+    if (eqW <= 0 || eqH <= 0 || outW <= 0 || outH <= 0)
+        return;
+
+    static constexpr float kIdentity[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    const float *m = stab ? stab : kIdentity;
+    bool isIdentity = true;
+    for (int i = 0; i < 9; ++i)
+        if (std::abs(m[i] - kIdentity[i]) > 1e-6f)
+            isIdentity = false;
+
+    const color::Grade neutral;
+    const color::Grade &cg = colorGrade ? *colorGrade : neutral;
+    const Grade grade(cg);
+    const bool hasGrade = !cg.isNeutral() || cg.hasLook();
+
+    if (isIdentity && eqW == outW && eqH == outH) {
+        const size_t pixels = static_cast<size_t>(outW) * outH;
+        std::memcpy(outRgba, eqRgba, pixels * 4);
+        if (hasGrade)
+            GradeRgba(outRgba, pixels, cg);
+        return;
+    }
+
+    const size_t pixels = static_cast<size_t>(outW) * outH;
+    acrossRows(outH, pixels, [&](int rowBegin, int rowEnd) {
+        for (int py = rowBegin; py < rowEnd; ++py) {
+            const float lat =
+                (0.5f - (static_cast<float>(py) + 0.5f) / static_cast<float>(outH)) * kPi;
+            const float cl = std::cos(lat);
+            const float sl = std::sin(lat);
+            for (int px = 0; px < outW; ++px) {
+                float u, v;
+                if (isIdentity) {
+                    u = (static_cast<float>(px) + 0.5f) / static_cast<float>(outW);
+                    v = (static_cast<float>(py) + 0.5f) / static_cast<float>(outH);
+                } else {
+                    const float lon =
+                        ((static_cast<float>(px) + 0.5f) / static_cast<float>(outW) - 0.5f) *
+                        (2.0f * kPi);
+                    const float qx = cl * std::sin(lon);
+                    const float qy = sl;
+                    const float qz = -cl * std::cos(lon);
+                    const float wx = m[0] * qx + m[1] * qy + m[2] * qz;
+                    const float wy = m[3] * qx + m[4] * qy + m[5] * qz;
+                    const float wz = m[6] * qx + m[7] * qy + m[8] * qz;
+                    const float srcLon = std::atan2(wx, -wz);
+                    const float srcLat = std::asin(std::clamp(wy, -1.0f, 1.0f));
+                    u = srcLon / (2.0f * kPi) + 0.5f;
+                    v = 0.5f - srcLat / kPi;
+                }
+                float rgba[4];
+                sampleEquirect(eqRgba, eqW, eqH, u, v, rgba);
+                if (hasGrade)
+                    gradeRgb(rgba, grade);
+                uint8_t *dst = outRgba + (static_cast<size_t>(py) * outW + px) * 4;
+                for (int c = 0; c < 4; ++c)
+                    dst[c] = static_cast<uint8_t>(std::clamp(rgba[c] + 0.5f, 0.0f, 255.0f));
+            }
+        }
+    });
+}
+
 void GradeRgba(uint8_t *rgba, size_t pixels, const color::Grade &grade)
 {
     if (grade.isNeutral())

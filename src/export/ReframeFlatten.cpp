@@ -1,6 +1,7 @@
 #include "ReframeFlatten.h"
 
 #include "ReframeRenderer.h"
+#include "SpatialMetadata.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -8,6 +9,8 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
 #include <libavutil/opt.h>
+#include <libavutil/spherical.h>
+#include <libavutil/stereo3d.h>
 #include <libswscale/swscale.h>
 }
 
@@ -601,6 +604,41 @@ bool openEncoder(const FlattenConfig &p, Encoder &e, std::string &tenBitWhy, std
     }
     e.stream->time_base = e.ctx->time_base;
 
+    if (p.spherical) {
+        // Spherical Video V2 boxes (st3d mono, sv3d/proj/equi): FFmpeg's MP4
+        // muxer emits them from stream side data when unofficial extensions
+        // are allowed. V1 uuid XML is injected in finish().
+        e.fmt->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+        size_t sphSize = 0;
+        AVSphericalMapping *sph = av_spherical_alloc(&sphSize);
+        if (!sph) {
+            err = "cannot allocate spherical metadata";
+            return false;
+        }
+        sph->projection = AV_SPHERICAL_EQUIRECTANGULAR;
+        if (!av_packet_side_data_add(&e.stream->codecpar->coded_side_data,
+                                     &e.stream->codecpar->nb_coded_side_data, AV_PKT_DATA_SPHERICAL,
+                                     sph, sphSize, 0)) {
+            av_free(sph);
+            err = "cannot attach spherical metadata";
+            return false;
+        }
+        size_t s3dSize = 0;
+        AVStereo3D *s3d = av_stereo3d_alloc_size(&s3dSize);
+        if (!s3d) {
+            err = "cannot allocate stereo3d metadata";
+            return false;
+        }
+        s3d->type = AV_STEREO3D_2D;
+        if (!av_packet_side_data_add(&e.stream->codecpar->coded_side_data,
+                                     &e.stream->codecpar->nb_coded_side_data, AV_PKT_DATA_STEREO3D,
+                                     s3d, s3dSize, 0)) {
+            av_free(s3d);
+            err = "cannot attach stereo3d metadata";
+            return false;
+        }
+    }
+
     if (p.audio_sample_rate > 0) {
         const AVCodec *aenc = avcodec_find_encoder(AV_CODEC_ID_AAC);
         if (!aenc) {
@@ -879,7 +917,7 @@ bool FlattenWriter::open(const FlattenConfig &cfg, std::string &err)
         d->close();
         return false;
     }
-    d->flatRgba.assign(static_cast<size_t>(cfg.out_w) * cfg.out_h * 4, 0);
+    d->flatRgba.clear();
     d->opened = true;
     return true;
 }
@@ -887,6 +925,7 @@ bool FlattenWriter::open(const FlattenConfig &cfg, std::string &err)
 bool FlattenWriter::encodeFrame(const uint8_t *eqRgba, int eqW, int eqH, const ReframeView &view,
                                 std::string &err)
 {
+    d->flatRgba.resize(static_cast<size_t>(d->cfg.out_w) * d->cfg.out_h * 4);
     RenderRectilinear(eqRgba, eqW, eqH, d->flatRgba.data(), d->cfg.out_w, d->cfg.out_h, view);
     return encodeRgba(err);
 }
@@ -941,8 +980,23 @@ bool FlattenWriter::addEquirectPanes(const uint8_t *eqRgba, int eqW, int eqH,
         std::copy(stab, stab + 9, view.stab);
     if (colorGrade)
         view.colorGrade = *colorGrade;
+    d->flatRgba.resize(static_cast<size_t>(d->cfg.out_w) * d->cfg.out_h * 4);
     RenderRectilinearPanes(eqRgba, eqW, eqH, d->flatRgba.data(), d->cfg.out_w, d->cfg.out_h, panes,
                            fillRgba, view);
+    return encodeRgba(err);
+}
+
+bool FlattenWriter::addSphericalEquirectFrame(const uint8_t *eqRgba, int eqW, int eqH,
+                                              const float stab[9], const color::Grade *colorGrade,
+                                              std::string &err)
+{
+    if (!d->opened) {
+        err = "FlattenWriter::addSphericalEquirectFrame before open()";
+        return false;
+    }
+    d->flatRgba.resize(static_cast<size_t>(d->cfg.out_w) * d->cfg.out_h * 4);
+    RenderEquirect(eqRgba, eqW, eqH, d->flatRgba.data(), d->cfg.out_w, d->cfg.out_h, stab,
+                   colorGrade);
     return encodeRgba(err);
 }
 
@@ -1065,6 +1119,8 @@ int64_t FlattenWriter::finish(std::string &err)
         err = avErr("close the output file", ret);
         return -1;
     }
+    if (d->cfg.spherical && d->enc.fileOpened && !injectSphericalV1(d->cfg.out_path, err))
+        return -1;
     d->finished = true;
     d->opened = false;
     return d->written;

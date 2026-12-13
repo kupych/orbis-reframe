@@ -1173,6 +1173,161 @@ bool VulkanFisheyeStitcher::renderViewsImpl(const VulkanLensInput &f0, const Vul
     return true;
 }
 
+bool VulkanFisheyeStitcher::renderEquirectVk(const VulkanLensInput &f0, const VulkanLensInput &f1,
+                                             const orbiscore::StitchGpuParams &params, int outW,
+                                             int outH, const float stab[9],
+                                             const color::Grade *colorGrade, ViewFormat fmt,
+                                             std::vector<uint8_t> &out, VulkanLensOutcome *r0,
+                                             VulkanLensOutcome *r1, std::string &err)
+{
+    if (!m_ready || !d->nv12 || !m_viewReady) {
+        err = "renderEquirectVk requires initAdopt() and the fused view pipeline";
+        return false;
+    }
+    if (!d->settle(err))
+        return false;
+    if (outW <= 0 || outH <= 0 || (outW & 3) != 0 || (outH & 1) != 0) {
+        err = "bad dimensions (outW must be a multiple of 4, outH a multiple of 2)";
+        return false;
+    }
+    const bool hasLook = colorGrade && colorGrade->hasLook() && d->effects.ready();
+    const VkPipeline eqPipe = d->equirectPassPipeline(hasLook);
+    if (!eqPipe) {
+        err = "equirect compute pipeline creation failed";
+        return false;
+    }
+    const VkDeviceSize pixels = static_cast<VkDeviceSize>(outW) * outH;
+    const VkDeviceSize outBytes = fmt == ViewFormat::Rgba   ? pixels * 4
+                                  : fmt == ViewFormat::P010 ? pixels * 3
+                                                            : pixels * 3 / 2;
+    if (!d->ensureUbo(err) || !d->ensureFlat(outBytes, err))
+        return false;
+
+    const VkImageView v0 = d->nv12ViewFor(f0.image, f0.format);
+    const VkImageView v1 = d->nv12ViewFor(f1.image, f1.format);
+    if (!v0 || !v1) {
+        err = "vkCreateImageView (ycbcr) failed";
+        return false;
+    }
+
+    const color::Lut3D *lut = colorGrade && colorGrade->hasLut() ? colorGrade->lut.get() : nullptr;
+    d->luts.beginFrame();
+    const VkDescriptorSet lutSet = d->luts.setFor(lut ? colorGrade->lut : nullptr);
+    const VkDescriptorSet lookSet =
+        d->luts.setFor(colorGrade && colorGrade->hasLook() ? colorGrade->look : nullptr);
+
+    ShaderParams sp{};
+    packParams(params, outW, outH, sp);
+    if (!d->writeParams(sp, params, err))
+        return false;
+
+    {
+        VkDescriptorImageInfo img0{VK_NULL_HANDLE, v0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo img1{VK_NULL_HANDLE, v1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo flatInfo{d->flatBuf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[3]{};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[0].dstSet = d->vwSet;
+        w[0].dstBinding = 1;
+        w[0].descriptorCount = 1;
+        w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w[0].pImageInfo = &img0;
+        w[1] = w[0];
+        w[1].dstBinding = 2;
+        w[1].pImageInfo = &img1;
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[2].dstSet = d->vwSet;
+        w[2].dstBinding = 3;
+        w[2].descriptorCount = 1;
+        w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[2].pBufferInfo = &flatInfo;
+        VkWriteDescriptorSet ws[5] = {w[0], w[1], w[2], w[0], w[1]};
+        ws[3].dstSet = ws[4].dstSet = d->descSet;
+        vkUpdateDescriptorSets(d->device, 5, ws, 0, nullptr);
+    }
+
+    if (!d->ensureFlow(params, err))
+        return false;
+    vkResetCommandBuffer(d->cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(d->cmd, &bi);
+    d->recordFlowUpload(d->cmd);
+    d->recordSeamFade(d->cmd, params);
+    d->tsReset();
+
+    const VulkanLensInput *in[2] = {&f0, &f1};
+    VkImageMemoryBarrier toRead[2]{};
+    for (int i = 0; i < 2; ++i) {
+        toRead[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toRead[i].oldLayout = in[i]->layout;
+        toRead[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toRead[i].srcAccessMask = 0;
+        toRead[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toRead[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead[i].image = in[i]->image;
+        toRead[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                         lensImages(f0, f1), toRead);
+
+    d->tsWrite(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0);
+    d->recordBlurCells(d->cmd, params);
+
+    vkCmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, eqPipe);
+    const VkDescriptorSet vwSets[2] = {d->vwSet, lutSet};
+    vkCmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->vwPipeLayout, 0, 2, vwSets,
+                            0, nullptr);
+    if (hasLook && eqPipe == d->eqPipelines[1]) {
+        const float frame[4] = {0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH)};
+        d->effects.bind(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->vwPipeLayout, 2,
+                        colorGrade->effects, frame, lookSet, 0.0f);
+    }
+
+    ViewPush vp{};
+    vp.pass = 1;
+    vp.outW = outW;
+    vp.outH = outH;
+    vp.fmt = fmt == ViewFormat::Rgba ? 1 : fmt == ViewFormat::P010 ? 2 : 0;
+    for (int col = 0; col < 3; ++col)
+        for (int row = 0; row < 3; ++row)
+            vp.stab[col * 4 + row] = stab ? stab[row * 3 + col] : (row == col ? 1.0f : 0.0f);
+    for (int i = 0; i < 4; ++i)
+        vp.colorGrade[i] = colorGrade ? colorGrade->adjust[i] : 0.0f;
+    VulkanLutStore::pushValues(lut, colorGrade ? colorGrade->lutMix : 0.0f, vp.colorLut);
+
+    vkCmdPushConstants(d->cmd, d->vwPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vp), &vp);
+    vkCmdDispatch(d->cmd, (static_cast<uint32_t>(outW / 4) + 15) / 16,
+                  (static_cast<uint32_t>(outH) + 3) / 4, 1);
+    d->tsWrite(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1);
+
+    VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    toHost.srcQueueFamilyIndex = toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toHost.buffer = d->flatBuf;
+    toHost.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 0, nullptr, 1, &toHost, 0, nullptr);
+
+    vkEndCommandBuffer(d->cmd);
+
+    std::chrono::steady_clock::time_point tSubmit;
+    if (!d->submitAfterLenses(d->cmd, f0, f1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_READ_BIT, r0, r1, err, &tSubmit))
+        return false;
+    const auto tDone = std::chrono::steady_clock::now();
+    d->tsRead(false);
+
+    out.resize(static_cast<size_t>(outBytes));
+    std::memcpy(out.data(), d->flatMap, static_cast<size_t>(outBytes));
+    d->timing.fenceWaitMs = msBetween(tSubmit, tDone);
+    d->timing.copyMs = msBetween(tDone, std::chrono::steady_clock::now());
+    return true;
+}
+
 bool VulkanFisheyeStitcher::measureSeamVk(const VulkanLensInput &f0, const VulkanLensInput &f1,
                                           const orbiscore::StitchGpuParams &params,
                                           orbiscore::SeamCosts &out,
