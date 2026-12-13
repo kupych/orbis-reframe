@@ -28,11 +28,14 @@
 #include <string>
 #include <vector>
 
+#include <ClipMetadata.h>       // camera::ReadClipImu (--stab)
 #include <NativeStitchSource.h> // stitch::NativeStitchSource, stitch::Frame, stitch::PreviewStitchConfig
 #include <ProbeClip.h>          // stitch::ProbeClip
+#include <orbis-core/stab/GyroStabilizer.h>
 
 #include "FlatVideoReader.h" // exportpipe::FlatVideoReader::probe (--inset)
 #include "InsetCompositor.h" // exportpipe::InsetCompositor (--inset)
+#include "OutputSettings.h"  // OutputSettings::kH264MaxWidth
 #include "PaneLayout.h"      // pane::rects (--split)
 #include "ReframeFlatten.h"  // exportpipe::FlattenWriter
 #include "ReframeRenderer.h" // exportpipe::PaneView (--split on the CPU path)
@@ -59,11 +62,12 @@ struct Args {
     double fps = 0.0; // 0 = source fps
     bool h265 = true;
     bool tenBit = false;
+    bool equirect = false;
+    std::string stabMode = "off"; // off | lean | horizon | direction
     int64_t bitrateKbps = 40000;
     int stitchW = 0; // equirect intermediate width (0 => auto)
     int stitchH = 0;
-    stitch::PreviewStitchConfig::LensGuard lensGuard =
-        stitch::PreviewStitchConfig::LensGuard::Premium;
+    std::optional<stitch::PreviewStitchConfig::LensGuard> lensGuard; // unset => auto from clip
     stitch::PreviewStitchConfig::Method method =
         stitch::PreviewStitchConfig::Method::New; // as a new clip's
     bool seamColourBlend = true;                  // with the new stitcher
@@ -123,10 +127,12 @@ const char kUsage[] =
     "  --fps N                output frame rate (default: source fps)\n"
     "  --codec h264|h265     output codec (default h265)\n"
     "  --bit-depth 8|10      10 = HEVC Main 10 from P010 (h265 only; default 8)\n"
+    "  --equirect            360 equirectangular output (2:1, Spherical V1+V2 metadata)\n"
+    "  --stab MODE           stabilization: off | lean | horizon | direction (default off)\n"
     "  --bitrate KBPS        output bitrate (default 40000)\n"
     "  --stitch-size WxH     equirect intermediate resolution, 2:1 (default: the full\n"
     "                        source sphere, at least 2*outW)\n"
-    "  --lens-guard G        none | standard | premium (default premium)\n"
+    "  --lens-guard G        auto | none | standard | premium (default auto: from clip)\n"
     "  --depth-seam          the old stitcher with its depth-aware seam\n"
     "  --no-depth-seam       the old stitcher at infinity (a fixed seam)\n"
     "  --new-stitcher        the new stitcher (experimental; the default)\n"
@@ -215,7 +221,11 @@ Args parseArgs(int argc, char **argv)
                 a.tenBit = true;
             else
                 die("bad --bit-depth (want 8 or 10)");
-        } else if (k == "--bitrate")
+        } else if (k == "--equirect")
+            a.equirect = true;
+        else if (k == "--stab")
+            a.stabMode = next("--stab");
+        else if (k == "--bitrate")
             a.bitrateKbps = std::atoll(next("--bitrate").c_str());
         else if (k == "--depth-seam")
             a.method = stitch::PreviewStitchConfig::Method::DepthSeam;
@@ -229,14 +239,16 @@ Args parseArgs(int argc, char **argv)
             a.seamFlow = false;
         else if (k == "--lens-guard") {
             const std::string g = next("--lens-guard");
-            if (g == "none")
+            if (g == "auto")
+                a.lensGuard.reset();
+            else if (g == "none")
                 a.lensGuard = stitch::PreviewStitchConfig::LensGuard::None;
             else if (g == "standard")
                 a.lensGuard = stitch::PreviewStitchConfig::LensGuard::Standard;
             else if (g == "premium")
                 a.lensGuard = stitch::PreviewStitchConfig::LensGuard::Premium;
             else
-                die("bad --lens-guard (want none, standard or premium)");
+                die("bad --lens-guard (want auto, none, standard or premium)");
         } else if (k == "--stitch-size") {
             if (!parseWxH(next("--stitch-size"), a.stitchW, a.stitchH))
                 die("bad --stitch-size (want WxH)");
@@ -340,6 +352,10 @@ Args parseArgs(int argc, char **argv)
     }
     if (a.tenBit && !a.h265)
         die("--bit-depth 10 needs --codec h265");
+    if (a.outW > OutputSettings::kH264MaxWidth && !a.h265)
+        die("width above 4096 needs --codec h265");
+    if (a.equirect && a.outW != a.outH * 2)
+        die("--equirect needs a 2:1 --size (e.g. 5760x2880)");
     a.split = a.split.clamped();
     for (int n = a.split.count(); n < pane::kMaxPanes; ++n)
         if (!a.paneKeys[n].empty())
@@ -411,15 +427,38 @@ int main(int argc, char **argv)
     if (trimOut - trimIn < 100)
         die("trimmed range shorter than 100 ms");
 
-    int eqW = a.stitchW > 0 ? a.stitchW : stitch::ExportStitchWidth(probe.width, a.outW);
+    int eqW = a.stitchW > 0
+                  ? a.stitchW
+                  : (a.equirect ? a.outW : stitch::ExportStitchWidth(probe.width, a.outW));
     eqW &= ~1;
     const int eqH = (a.stitchH > 0 ? a.stitchH : eqW / 2) & ~1;
 
+    std::shared_ptr<orbiscore::GyroStabilizer> stab;
+    if (a.stabMode != "off") {
+        orbiscore::StabConfig scfg;
+        if (a.stabMode == "lean")
+            scfg = orbiscore::StabConfig::preset(orbiscore::StabMode::LeanFollow);
+        else if (a.stabMode == "horizon")
+            scfg = orbiscore::StabConfig::preset(orbiscore::StabMode::HorizonLock);
+        else if (a.stabMode == "direction")
+            scfg = orbiscore::StabConfig::preset(orbiscore::StabMode::DirectionLock);
+        else
+            die("bad --stab (want off, lean, horizon or direction)");
+        const std::optional<orbiscore::ImuTrack> imu = camera::ReadClipImu(a.input);
+        if (!imu)
+            die("cannot read IMU for --stab");
+        stab = std::make_shared<orbiscore::GyroStabilizer>();
+        stab->build(*imu, scfg, 0.0);
+        if (!stab->ready())
+            die("stabilizer failed to build");
+    }
+
     std::printf("source: %dx%d @ %.3f fps, %lld ms\n", probe.width, probe.height, probe.fps,
                 static_cast<long long>(probe.duration_ms));
-    std::printf("export: [%lld, %lld) ms -> %s  %dx%d %s @ %.3f fps (equirect %dx%d)\n",
+    std::printf("export: [%lld, %lld) ms -> %s  %dx%d %s%s @ %.3f fps (equirect %dx%d, stab %s)\n",
                 static_cast<long long>(trimIn), static_cast<long long>(trimOut), a.output.c_str(),
-                a.outW, a.outH, a.h265 ? "h265" : "h264", fps, eqW, eqH);
+                a.outW, a.outH, a.h265 ? "h265" : "h264", a.equirect ? " 360-equirect" : "", fps,
+                eqW, eqH, a.stabMode.c_str());
 
     // Bake one pose per output frame from a real ReframeTrack.
     const qint64 frameDurMs = static_cast<qint64>(std::llround(1000.0 / fps));
@@ -535,7 +574,8 @@ int main(int argc, char **argv)
     stitch::PreviewStitchConfig sc;
     sc.width = eqW;
     sc.height = eqH;
-    sc.lensGuard = a.lensGuard;
+    sc.lensGuard = a.lensGuard.value_or(
+        probe.lens_guards.forNewClip(stitch::PreviewStitchConfig::LensGuard::Premium));
     sc.method = a.method;
     sc.seamColourBlend = a.seamColourBlend;
     sc.seamFlow = a.seamFlow;
@@ -544,6 +584,14 @@ int main(int argc, char **argv)
         die(src->GetLastError());
     if (!src->SeekTo(trimIn))
         die(src->GetLastError());
+    if (stab && stab->ready()) {
+        stitch::CaptureTiming ct;
+        ct.readoutSec[0] = ct.readoutSec[1] = stab->readoutSec();
+        ct.rotationAt = [stab](double tSec, double dtSec, float r[3]) {
+            stab->bodyRotation(tSec, dtSec, r);
+        };
+        src->SetCaptureTiming(ct);
+    }
 
     // --- reproject + NVENC encode, frame by frame ---
     exportpipe::FlattenConfig fc;
@@ -553,6 +601,7 @@ int main(int argc, char **argv)
     fc.fps = fps;
     fc.h265 = a.h265;
     fc.ten_bit = a.tenBit;
+    fc.spherical = a.equirect;
     fc.bitrate_kbps = a.bitrateKbps;
 
     exportpipe::FlattenWriter writer;
@@ -597,10 +646,11 @@ int main(int argc, char **argv)
     // straight to the encoder -- no CPU equirect->rectilinear pass, no
     // RGBA->YUV swscale. Needs outW % 4 == 0 and outH % 2 == 0 (the shader's
     // packing).
-    const bool gpuFlat = src->GpuReframeAvailable() && (a.outW % 4) == 0 && (a.outH % 2) == 0;
+    const bool gpuDirect = (a.equirect ? src->GpuViewAvailable() : src->GpuReframeAvailable()) &&
+                           (a.outW % 4) == 0 && (a.outH % 2) == 0;
     const char *encName = exportpipe::hwEncoderName(a.h265);
     std::printf("reproject: %s, encoder: %s, %s\n",
-                gpuFlat ? "GPU (straight to the encoder)" : "CPU (multithreaded scanlines)",
+                gpuDirect ? "GPU (straight to the encoder)" : "CPU (multithreaded scanlines)",
                 encName ? encName : "none", writer.tenBit() ? "10-bit (Main 10)" : "8-bit");
     bool depthReported = !writer.tenBit();
 
@@ -612,21 +662,43 @@ int main(int argc, char **argv)
         const std::vector<view::Pose> &pp = panePoses[n];
         return pp[std::min<size_t>(static_cast<size_t>(written), pp.size() - 1)];
     };
-    if (!rects.empty()) {
+    if (!a.equirect && !rects.empty()) {
         std::vector<stitch::NativeStitchSource::ViewPane> panes;
         for (const pane::Rect &r : rects)
             panes.push_back({r.x, r.y, r.w, r.h});
         src->SetViewPanes(
             panes, [&](int64_t, int n, view::Pose &pose) { pose = panePose(n); }, fillRgba);
     }
+    if (a.equirect) {
+        grade.effects = fx::Render{};
+        grade.setLook(grade.look, grade.lookMix);
+    }
+    auto stabAt = [&stab](const orbiscore::FramePts &pts, float mOut[9]) {
+        if (stab) {
+            float m[3][3];
+            stab->correctionMatrix(pts.sec(), m);
+            std::copy(&m[0][0], &m[0][0] + 9, mOut);
+        }
+    };
     while (written < frameCount) {
-        grade.effects.setFrame(uint32_t(written)); // the film grain's frame
+        if (!a.equirect)
+            grade.effects.setFrame(uint32_t(written)); // the film grain's frame
         const view::Pose *pose =
             poseCount > 0 ? &poses[static_cast<size_t>(std::min<int64_t>(written, poseCount - 1))]
                           : nullptr;
 
-        if (gpuFlat) {
-            stitch::FlatFrame ff = src->ReadFlatFrame(a.outW, a.outH, pose, nullptr, colorGrade);
+        if (gpuDirect) {
+            stitch::FlatFrame ff = a.equirect
+                                       ? src->ReadEquirectFrame(a.outW, a.outH, stabAt, colorGrade)
+                                       : src->ReadFlatFrame(
+                                             a.outW, a.outH,
+                                             [pose, &stabAt](const orbiscore::FramePts &pts,
+                                                             view::Pose &p, float s[9]) {
+                                                 if (pose)
+                                                     p = *pose;
+                                                 stabAt(pts, s);
+                                             },
+                                             colorGrade);
             if (ff.data.empty()) {
                 if (!src->GetLastError().empty())
                     die(src->GetLastError());
@@ -652,25 +724,34 @@ int main(int argc, char **argv)
             if (!depthReported)
                 std::printf("frames: 8-bit (CPU path), widened into the 10-bit file\n");
             depthReported = true;
-            std::vector<exportpipe::PaneView> views;
-            for (size_t n = 0; n < rects.size(); ++n) {
-                exportpipe::PaneView v;
-                v.x = rects[n].x;
-                v.y = rects[n].y;
-                v.w = rects[n].w;
-                v.h = rects[n].h;
-                if (n > 0)
-                    v.pose = panePose(n);
-                else if (pose)
-                    v.pose = *pose;
-                views.push_back(v);
+            float s[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            if (stab)
+                stabAt({eq.timestamp_ms, eq.timestamp_us}, s);
+            if (a.equirect) {
+                if (!writer.addSphericalEquirectFrame(eq.rgba.data(), eq.width, eq.height,
+                                                      stab ? s : nullptr, colorGrade, err))
+                    die(err);
+            } else {
+                std::vector<exportpipe::PaneView> views;
+                for (size_t n = 0; n < rects.size(); ++n) {
+                    exportpipe::PaneView v;
+                    v.x = rects[n].x;
+                    v.y = rects[n].y;
+                    v.w = rects[n].w;
+                    v.h = rects[n].h;
+                    if (n > 0)
+                        v.pose = panePose(n);
+                    else if (pose)
+                        v.pose = *pose;
+                    views.push_back(v);
+                }
+                if (!(views.empty()
+                          ? writer.addEquirectFrame(eq.rgba.data(), eq.width, eq.height, pose,
+                                                    stab ? s : nullptr, colorGrade, err)
+                          : writer.addEquirectPanes(eq.rgba.data(), eq.width, eq.height, views,
+                                                    fillRgba, stab ? s : nullptr, colorGrade, err)))
+                    die(err);
             }
-            if (!(views.empty()
-                      ? writer.addEquirectFrame(eq.rgba.data(), eq.width, eq.height, pose, nullptr,
-                                                colorGrade, err)
-                      : writer.addEquirectPanes(eq.rgba.data(), eq.width, eq.height, views,
-                                                fillRgba, nullptr, colorGrade, err)))
-                die(err);
         }
         ++written;
         const int pct = frameCount > 0 ? static_cast<int>(written * 100 / frameCount) : 100;

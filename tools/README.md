@@ -523,6 +523,10 @@ film) or a 3D LUT file, with `--look-strength PCT`.
 app does: the `--keys` / fixed view is pane 1, `--pane-keys N FILE` gives
 pane N (2-4) its own keys, and a pane without them looks the way the app's
 Fill panes sets it (turned from pane 1's first view, 90° across).
+`--equirect` exports the full 2:1 stitched sphere with Spherical Video V1
+and V2 metadata instead of a flat view (widths above 4096 px require
+`--codec h265`). `--stab off|lean|horizon|direction` applies gyro
+stabilization from the clip's IMU track (default `off`).
 `--gap PCT` (of the output height, default 0.4) and `--gap-color RRGGBB`
 set the divider.
 
